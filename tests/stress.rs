@@ -38,12 +38,12 @@ fn stress_reap() {
     };
 
     // Warm caches: parser code, allocators, etc.
-    let _ = reap(&ctx);
+    let _ = reap(&ctx).unwrap();
 
     let mut times = Vec::with_capacity(RUNS);
     for i in 1..=RUNS {
         let start = Instant::now();
-        let results = reap(&ctx);
+        let results = reap(&ctx).unwrap();
         let elapsed = start.elapsed();
         times.push(elapsed);
         println!(

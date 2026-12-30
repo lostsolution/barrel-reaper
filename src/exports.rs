@@ -5,11 +5,10 @@ use std::path::{Path, PathBuf};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_parser::Parser;
-use oxc_span::SourceType;
 
-use crate::path::{barrel_export_path, is_inside, is_relative_specifier};
+use crate::path::{barrel_export_path, is_inside, is_relative_specifier, source_type};
 use crate::resolver::ModuleResolver;
-use crate::{Context, SymbolKind};
+use crate::{Context, ReapError, SymbolKind};
 
 #[derive(Debug, Clone)]
 pub struct BarrelExport {
@@ -49,9 +48,8 @@ impl<'a> ExportCollector<'a> {
             return;
         };
 
-        let source_type = SourceType::from_path(file).unwrap_or_default();
         let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &source, source_type).parse();
+        let parsed = Parser::new(&allocator, &source, source_type(file)).parse();
 
         let mut stars = Vec::new();
         for stmt in &parsed.program.body {
@@ -213,10 +211,11 @@ pub fn collect_exports(
     barrel_file: &Path,
     ctx: &Context,
     resolver: &ModuleResolver,
-) -> HashMap<String, BarrelExport> {
-    let Ok(barrel) = fs::canonicalize(barrel_file) else {
-        return HashMap::new();
-    };
+) -> Result<HashMap<String, BarrelExport>, ReapError> {
+    let unreadable = |err| ReapError::BarrelFile(barrel_file.to_path_buf(), err);
+    let barrel = fs::canonicalize(barrel_file).map_err(unreadable)?;
+    // Also rejects a directory, which can be opened but not read.
+    fs::read_to_string(&barrel).map_err(unreadable)?;
 
     let barrel_dir = barrel.parent().unwrap_or(Path::new("")).to_path_buf();
 
@@ -230,5 +229,8 @@ pub fn collect_exports(
     };
 
     collector.collect(&barrel, None);
-    collector.exports
+    if collector.exports.is_empty() {
+        return Err(ReapError::NoExports(barrel));
+    }
+    Ok(collector.exports)
 }

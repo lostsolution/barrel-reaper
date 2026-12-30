@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use barrel_reaper::{Context, ReapedFile, reap};
+use barrel_reaper::{Context, ReapError, ReapedFile, reap};
 use tempfile::TempDir;
 
 struct Project {
@@ -45,6 +45,7 @@ impl Project {
     /// The reaped version of `path`. Panics if the file wasn't returned.
     fn reaped(&self, path: &str) -> ReapedFile {
         reap(&self.context())
+            .unwrap()
             .into_iter()
             .find(|f| f.file_path.ends_with(path))
             .unwrap_or_else(|| panic!("{path} was not reaped"))
@@ -120,7 +121,7 @@ fn local_binding_exported_as_default() {
 fn star_export_does_not_publish_a_default() {
     let p = Project::new(&[
         ("lib/index.ts", "export * from './m';"),
-        ("lib/m.ts", "const a = 1;\nexport { a as default };"),
+        ("lib/m.ts", "export const a = 1;\nexport { a as default };"),
         ("app/x.ts", "import Foo from '../lib';\n"),
     ]);
     let x = p.reaped("x.ts");
@@ -220,7 +221,7 @@ fn path_mapping_private_to_the_barrel_becomes_relative() {
         barrel_file: p.dir.path().join("core/lib/index.ts"),
         ..p.context()
     };
-    let mut contents: Vec<_> = reap(&ctx).into_iter().map(|f| f.content).collect();
+    let mut contents: Vec<_> = reap(&ctx).unwrap().into_iter().map(|f| f.content).collect();
     contents.sort();
     assert_eq!(
         contents,
@@ -345,7 +346,7 @@ fn reports_namespace_imports_and_reexports_without_touching_them() {
 fn ignores_side_effect_imports() {
     let mut files = LIB.to_vec();
     files.push(("app/x.ts", "import '../lib';\n"));
-    assert!(reap(&Project::new(&files).context()).is_empty());
+    assert!(reap(&Project::new(&files).context()).unwrap().is_empty());
 }
 
 #[test]
@@ -395,7 +396,7 @@ fn finds_consumers_of_a_barrel_not_named_index() {
         barrel_file: p.dir.path().join("lib/barrel.ts"),
         ..p.context()
     };
-    assert_eq!(reap(&ctx)[0].content, "import { a } from './m';");
+    assert_eq!(reap(&ctx).unwrap()[0].content, "import { a } from './m';");
 }
 
 #[test]
@@ -465,7 +466,7 @@ fn reap_linked_package(exports: &str) -> ReapedFile {
         barrel_alias: Some("@s/lib".to_string()),
         ..p.context()
     };
-    reap(&ctx).remove(0)
+    reap(&ctx).unwrap().remove(0)
 }
 
 #[cfg(unix)]
@@ -495,5 +496,67 @@ fn does_not_match_another_package_with_the_same_layout() {
         barrel_file: p.dir.path().join("one/lib/index.ts"),
         ..p.context()
     };
-    assert!(reap(&ctx).is_empty());
+    assert!(reap(&ctx).unwrap().is_empty());
+}
+
+// ---------- errors ----------
+
+#[test]
+fn invalid_glob_is_an_error() {
+    let p = Project::new(&LIB);
+    let ctx = Context {
+        search_glob: Some("app/{a,b".to_string()),
+        ..p.context()
+    };
+    assert!(matches!(reap(&ctx), Err(ReapError::SearchGlob(_))));
+}
+
+#[test]
+fn unusable_barrel_is_an_error() {
+    let p = Project::new(&[("lib/index.ts", "export const = ;"), ("lib/dir/m.ts", "")]);
+    assert!(matches!(reap(&p.context()), Err(ReapError::NoExports(_))));
+
+    let ctx = Context {
+        barrel_file: p.dir.path().join("lib/dir"),
+        ..p.context()
+    };
+    assert!(matches!(reap(&ctx), Err(ReapError::BarrelFile(..))));
+}
+
+#[test]
+fn file_with_syntax_errors_is_reported_and_left_alone() {
+    let source = "import { a } from '../lib';\nconst = ;\n";
+    let x = reap_consumer(source);
+    assert!(x.syntax_error);
+    assert_eq!(x.content, source);
+}
+
+#[test]
+fn jsx_in_a_js_file_is_not_a_syntax_error() {
+    let mut files = LIB.to_vec();
+    files.push((
+        "app/x.js",
+        "import { a } from '../lib';\nexport const X = () => <a />;\n",
+    ));
+    let x = Project::new(&files).reaped("x.js");
+    assert!(!x.syntax_error);
+    assert_eq!(x.imports_rewritten, 1);
+}
+
+#[test]
+fn results_are_sorted_by_path() {
+    let names: Vec<String> = (0..50).map(|i| format!("app/{i:02}.ts")).collect();
+    let mut files = LIB.to_vec();
+    files.extend(
+        names
+            .iter()
+            .map(|n| (n.as_str(), "import { a } from '../lib';")),
+    );
+    let paths: Vec<_> = reap(&Project::new(&files).context())
+        .unwrap()
+        .into_iter()
+        .map(|f| f.file_path)
+        .collect();
+    assert_eq!(paths.len(), 50);
+    assert!(paths.is_sorted());
 }

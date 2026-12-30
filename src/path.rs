@@ -1,5 +1,7 @@
 use std::path::{MAIN_SEPARATOR, Path};
 
+use oxc_span::SourceType;
+
 pub fn barrel_export_path(file: &Path, barrel_dir: &Path, alias: Option<&str>) -> String {
     let rel = file.strip_prefix(barrel_dir).unwrap_or(file);
     format!("{}/{}", alias.unwrap_or("."), extensionless(rel))
@@ -38,6 +40,16 @@ pub fn explicit_suffix(target: &Path, consumer_extension: &str) -> &'static str 
         Some("ts" | "tsx" | "js") => ".js",
         Some("jsx") => ".jsx",
         _ => "",
+    }
+}
+
+/// How to parse `file`. Plain `.js` may contain JSX, as in many React projects.
+pub fn source_type(file: &Path) -> SourceType {
+    let detected = SourceType::from_path(file).unwrap_or_default();
+    if detected.is_javascript() {
+        detected.with_jsx(true)
+    } else {
+        detected
     }
 }
 

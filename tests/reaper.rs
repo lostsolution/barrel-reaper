@@ -20,7 +20,7 @@ fn ctx(barrel: &str, alias: Option<&str>, glob: &str) -> Context {
 }
 
 fn assert_reap_matches(ctx: &Context, expected_path: &str) {
-    let results = reap(ctx);
+    let results = reap(ctx).unwrap();
     assert_eq!(results.len(), 1, "expected exactly one rewritten file");
     let expected = fs::read_to_string(expected_path).unwrap();
     assert_eq!(results[0].content, expected);
@@ -48,7 +48,7 @@ fn full_suite_via_relative() -> Context {
 
 fn collected_exports() -> HashMap<String, BarrelExport> {
     let ctx = full_suite_via_alias();
-    collect_exports(&ctx.barrel_file, &ctx, &ModuleResolver::new())
+    collect_exports(&ctx.barrel_file, &ctx, &ModuleResolver::new()).unwrap()
 }
 
 #[test]
@@ -100,7 +100,7 @@ fn renamed_named_reexport_keys_by_published_name() {
 #[test]
 fn finds_imports_via_alias() {
     let ctx = full_suite_via_alias();
-    let infos = find_barrel_imports(&ctx, &ModuleResolver::new());
+    let infos = find_barrel_imports(&ctx, &ModuleResolver::new()).unwrap();
 
     assert_eq!(infos.len(), 1);
     let info = &infos[0];
@@ -124,7 +124,7 @@ fn finds_imports_via_alias() {
 #[test]
 fn finds_imports_via_relative_paths() {
     let ctx = full_suite_via_relative();
-    let infos = find_barrel_imports(&ctx, &ModuleResolver::new());
+    let infos = find_barrel_imports(&ctx, &ModuleResolver::new()).unwrap();
 
     assert_eq!(infos.len(), 1);
     let info = &infos[0];
@@ -136,7 +136,7 @@ fn finds_imports_via_relative_paths() {
 #[test]
 fn renamed_named_import_records_local_alias() {
     let ctx = full_suite_via_alias();
-    let infos = find_barrel_imports(&ctx, &ModuleResolver::new());
+    let infos = find_barrel_imports(&ctx, &ModuleResolver::new()).unwrap();
     let imports = all_specifiers(&infos[0]);
     let renamed = imports
         .iter()
@@ -149,7 +149,7 @@ fn renamed_named_import_records_local_alias() {
 #[test]
 fn unrenamed_named_import_has_no_local_alias() {
     let ctx = full_suite_via_alias();
-    let infos = find_barrel_imports(&ctx, &ModuleResolver::new());
+    let infos = find_barrel_imports(&ctx, &ModuleResolver::new()).unwrap();
     let imports = all_specifiers(&infos[0]);
     let plain = imports
         .iter()
@@ -291,7 +291,8 @@ fn consumer_with_zero_resolvable_imports_is_flagged() {
         "tests/fixtures/unresolved/barrel/index.ts",
         None,
         "fixtures/unresolved/consumer/**",
-    ));
+    ))
+    .unwrap();
 
     assert_eq!(results.len(), 1, "expected the consumer to be returned");
     let r = &results[0];
@@ -313,7 +314,8 @@ fn relative_mode_flags_unresolvable_source() {
         "tests/fixtures/unresolvable-source/barrel/index.ts",
         None,
         "fixtures/unresolvable-source/consumer/**",
-    ));
+    ))
+    .unwrap();
 
     assert_eq!(results.len(), 1);
     let r = &results[0];
@@ -334,7 +336,8 @@ fn consumer_with_partially_unresolvable_import_is_rewritten_and_flagged() {
         "tests/fixtures/unresolved/barrel/index.ts",
         None,
         "fixtures/unresolved/consumer-partial/**",
-    ));
+    ))
+    .unwrap();
 
     assert_eq!(results.len(), 1);
     let r = &results[0];

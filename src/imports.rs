@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use globset::{Glob, GlobMatcher};
@@ -7,11 +8,12 @@ use ignore::{DirEntry, WalkBuilder};
 use oxc_allocator::Allocator;
 use oxc_ast::ast::*;
 use oxc_parser::Parser;
-use oxc_span::{GetSpan, SourceType, Span};
+use oxc_span::{GetSpan, Span};
 use rayon::prelude::*;
 
+use crate::path::source_type;
 use crate::resolver::ModuleResolver;
-use crate::{Context, SymbolKind};
+use crate::{Context, ReapError, SymbolKind};
 
 /// Skipped even when not in `.gitignore` (common build outputs that
 /// projects routinely forget to ignore).
@@ -58,53 +60,58 @@ pub struct BarrelImportInfo {
     pub statements: Vec<BarrelImportStatement>,
 }
 
-pub fn find_barrel_imports(ctx: &Context, resolver: &ModuleResolver) -> Vec<BarrelImportInfo> {
+pub fn find_barrel_imports(
+    ctx: &Context,
+    resolver: &ModuleResolver,
+) -> Result<Vec<BarrelImportInfo>, ReapError> {
     walk_barrel_candidates(ctx, resolver, |path, _source, statements| {
-        Some(BarrelImportInfo {
+        BarrelImportInfo {
             file_path: path.to_path_buf(),
-            statements,
-        })
+            statements: statements.unwrap_or_default(),
+        }
     })
 }
 
 /// Discovery pipeline: walk, fast-string pre-filter, parse, extract barrel
 /// import statements, then hand `(path, source, statements)` to `process`.
 /// Each file is read exactly once; files with no barrel imports are dropped
-/// before `process` runs.
+/// before `process` runs. `statements` is `None` for a file that mentions the
+/// barrel but doesn't parse. Results are sorted by path.
 pub(crate) fn walk_barrel_candidates<T, F>(
     ctx: &Context,
     resolver: &ModuleResolver,
     process: F,
-) -> Vec<T>
+) -> Result<Vec<T>, ReapError>
 where
-    F: Fn(&Path, &str, Vec<BarrelImportStatement>) -> Option<T> + Send + Sync,
+    F: Fn(&Path, &str, Option<Vec<BarrelImportStatement>>) -> T + Send + Sync,
     T: Send,
 {
-    let Ok(barrel_path) = fs::canonicalize(&ctx.barrel_file) else {
-        return Vec::new();
-    };
+    let barrel_path = fs::canonicalize(&ctx.barrel_file)
+        .map_err(|err| ReapError::BarrelFile(ctx.barrel_file.clone(), err))?;
     // oxc_resolver's per-file tsconfig walk-up needs absolute paths.
     // Canonicalizing the root once avoids a syscall per candidate.
-    let Ok(root) = fs::canonicalize(&ctx.root_dir) else {
-        return Vec::new();
-    };
+    let root = fs::canonicalize(&ctx.root_dir)
+        .map_err(|err| ReapError::RootDir(ctx.root_dir.clone(), err))?;
     let needles = build_needles(ctx, &barrel_path);
     let barrel_dir = barrel_path.parent().unwrap_or(&root);
     let matcher: Option<GlobMatcher> = ctx
         .search_glob
         .as_deref()
-        .and_then(|g| Glob::new(g).ok().map(|g| g.compile_matcher()));
+        .map(|g| Glob::new(g).map(|g| g.compile_matcher()))
+        .transpose()
+        .map_err(ReapError::SearchGlob)?;
 
     let walked = AtomicUsize::new(0);
     let needle_passed = AtomicUsize::new(0);
     let had_barrel = AtomicUsize::new(0);
+    let misses: Mutex<Vec<String>> = Mutex::default();
     let bump = |c: &AtomicUsize| {
         if ctx.debug {
             c.fetch_add(1, Ordering::Relaxed);
         }
     };
 
-    let results: Vec<T> = WalkBuilder::new(&root)
+    let mut results: Vec<(PathBuf, T)> = WalkBuilder::new(&root)
         .standard_filters(true)
         .filter_entry(|entry| {
             entry
@@ -126,19 +133,26 @@ where
             }
             bump(&needle_passed);
             let statements = extract_barrel_statements(path, &source, &barrel_path, resolver);
-            if statements.is_empty() {
+            if statements.as_ref().is_some_and(Vec::is_empty) {
                 if ctx.debug {
                     let rel = path.strip_prefix(&root).unwrap_or(path);
-                    eprintln!("debug skipped: {}", rel.display());
+                    let outcomes = specifier_outcomes(path, &source, resolver);
+                    let miss = format!("debug skipped: {}\n{outcomes}", rel.display());
+                    misses.lock().unwrap().push(miss);
                 }
                 return None;
             }
             bump(&had_barrel);
-            process(path, &source, statements)
+            let result = process(path, &source, statements);
+            Some((path.to_path_buf(), result))
         })
         .collect();
+    results.sort_by(|(a, _), (b, _)| a.cmp(b));
 
     if ctx.debug {
+        let mut misses = misses.into_inner().unwrap();
+        misses.sort();
+        eprint!("{}", misses.concat());
         eprintln!(
             "debug: walked {} · {} passed needle · {} had barrel imports",
             walked.load(Ordering::Relaxed),
@@ -146,7 +160,7 @@ where
             had_barrel.load(Ordering::Relaxed),
         );
     }
-    results
+    Ok(results.into_iter().map(|(_, result)| result).collect())
 }
 
 /// Short strings any file outside the barrel's directory must contain to
@@ -198,17 +212,36 @@ fn is_candidate_file(entry: &DirEntry, root_dir: &Path, matcher: Option<&GlobMat
     matcher.is_match(rel)
 }
 
+/// One line per import in `source`: what the resolver made of its specifier.
+fn specifier_outcomes(file: &Path, source: &str, resolver: &ModuleResolver) -> String {
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type(file)).parse();
+
+    let mut out = String::new();
+    for (specifier, _) in parsed.program.body.iter().filter_map(barrel_statement) {
+        let outcome = match resolver.try_resolve(specifier, file) {
+            Ok(path) => path.display().to_string(),
+            Err(err) => err.to_string(),
+        };
+        out.push_str(&format!("  '{specifier}' -> {outcome}\n"));
+    }
+    out
+}
+
+/// `None` when the file has syntax errors: its spans can't be trusted.
 fn extract_barrel_statements(
     file: &Path,
     source: &str,
     barrel_path: &Path,
     resolver: &ModuleResolver,
-) -> Vec<BarrelImportStatement> {
-    let source_type = SourceType::from_path(file).unwrap_or_default();
+) -> Option<Vec<BarrelImportStatement>> {
     let allocator = Allocator::default();
-    let parsed = Parser::new(&allocator, source, source_type).parse();
+    let parsed = Parser::new(&allocator, source, source_type(file)).parse();
 
-    parsed
+    if parsed.panicked || !parsed.errors.is_empty() {
+        return None;
+    }
+    let statements = parsed
         .program
         .body
         .iter()
@@ -218,7 +251,8 @@ fn extract_barrel_statements(
             explicit_extension: explicit_extension(specifier, barrel_path),
             ..statement
         })
-        .collect()
+        .collect();
+    Some(statements)
 }
 
 /// The specifier and shape of a statement that pulls names from a module.

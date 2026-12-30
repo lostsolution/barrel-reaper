@@ -30,7 +30,9 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --all-targets
+        run: |
+          cargo test --all-targets
+          cargo test --doc
 
       - name: Type-check expected fixtures
         run: cargo test --test typecheck -- --ignored

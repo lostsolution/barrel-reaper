@@ -41,12 +41,12 @@ run the rewriter.
 
 | Module       | Owns                                                      |
 | ------------ | --------------------------------------------------------- |
-| `lib.rs`     | Public surface: `reap`, `Context`, `ReapedFile`, `SymbolKind` |
+| `lib.rs`     | Public surface: `reap`, `Context`, `ReapedFile`, `ReapError`, `SymbolKind` |
 | `resolver.rs`| `ModuleResolver` — wraps `oxc_resolver` with `TsconfigDiscovery::Auto` (per-file walk-up) |
 | `exports.rs` | `collect_exports` — recursive walk of the barrel; produces `HashMap<String, BarrelExport>` keyed by published name |
 | `imports.rs` | `walk_barrel_candidates` — shared discovery pipeline. `find_barrel_imports` — public discovery-only wrapper |
 | `reaper.rs`  | `rewrite` — formats new imports from `(source, statements)`, splices them in by byte span |
-| `path.rs`    | Path string helpers. No `Context` coupling |
+| `path.rs`    | Path and file-type helpers. No `Context` coupling |
 | `cli/`       | `Args` and the headless runner: calls `reap`, prints warnings and the summary to stderr. Behind the `cli` feature |
 
 ## Key design decisions
@@ -60,6 +60,14 @@ on the same line survive.
 be rewritten, the rest stay in a narrowed import from the barrel. Namespace
 imports (`import * as Lib`) and consumer re-exports (`export { Foo } from`) are
 left alone and reported in `ReapedFile::skipped`.
+
+**Two levels of errors.** Bad input that would affect every file (barrel, root,
+glob) is a `ReapError` and stops the run before any write. A problem with one
+consumer (syntax error, failed write) is recorded on its `ReapedFile`, and the
+other files still go through. Results are sorted by path, so output is stable.
+
+`debug: true` is the one case where library code prints: resolver outcomes for
+files that mention the barrel but don't import it go straight to stderr.
 
 **Structs only when state outlives a single call.** Short-lived accumulators
 pass by `&mut` on the stack — no struct needed. Two cases earn the struct:

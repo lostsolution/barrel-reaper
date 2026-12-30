@@ -17,7 +17,7 @@ cargo install --path .
 
 ## Usage
 
-```
+```text
 Usage: barrel-reaper [OPTIONS] --barrel-file <PATH>
 
 Options:
@@ -72,18 +72,26 @@ workspace package.
 
 ## Library
 
-```rust
-use barrel_reaper::{reap, Context};
+```rust,no_run
+use barrel_reaper::{reap, Context, ReapError};
 use std::path::PathBuf;
 
-let results = reap(&Context {
-    barrel_file:  PathBuf::from("src/lib/index.ts"),
-    barrel_alias: Some("@lib".into()),
-    search_glob:  Some("src/**".into()),
-    root_dir:     PathBuf::from("."),
-    dry_run:      false,
-    debug:        false,
-});
+fn main() -> Result<(), ReapError> {
+    let files = reap(&Context {
+        barrel_file:  PathBuf::from("src/lib/index.ts"),
+        barrel_alias: Some("@lib".into()),
+        search_glob:  Some("src/**".into()),
+        root_dir:     PathBuf::from("."),
+        dry_run:      false,
+        debug:        false,
+    })?;
+
+    // Problems with one file don't stop the run, so check each result.
+    for file in files.iter().filter(|f| f.write_error.is_some()) {
+        eprintln!("not saved: {}", file.file_path.display());
+    }
+    Ok(())
+}
 ```
 
 ## Development

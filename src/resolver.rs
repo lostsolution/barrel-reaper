@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use oxc_resolver::{ResolveOptions, Resolver, TsconfigDiscovery};
+use oxc_resolver::{ResolveError, ResolveOptions, Resolver, TsconfigDiscovery};
 
 pub struct ModuleResolver {
     inner: Resolver,
@@ -34,11 +34,14 @@ impl ModuleResolver {
 
     /// Must use `resolve_file` (not the dir-form API): `TsconfigDiscovery::Auto`
     /// is silently ignored by the dir form.
-    pub fn resolve(&self, specifier: &str, from_file: &Path) -> Option<PathBuf> {
+    pub fn try_resolve(&self, specifier: &str, from_file: &Path) -> Result<PathBuf, ResolveError> {
         self.inner
             .resolve_file(from_file, specifier)
-            .ok()
             .map(|res| res.full_path())
+    }
+
+    pub fn resolve(&self, specifier: &str, from_file: &Path) -> Option<PathBuf> {
+        self.try_resolve(specifier, from_file).ok()
     }
 }
 

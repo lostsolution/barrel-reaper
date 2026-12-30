@@ -70,6 +70,8 @@ pub fn rewrite(
         imports_rewritten,
         unresolved,
         skipped,
+        syntax_error: false,
+        write_error: None,
     }
 }
 
