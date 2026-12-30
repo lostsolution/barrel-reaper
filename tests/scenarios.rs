@@ -210,11 +210,17 @@ fn path_mapping_private_to_the_barrel_becomes_relative() {
             "app/tsconfig.json",
             r#"{"compilerOptions":{"paths":{"~/*":["./*"]}}}"#,
         ),
-        ("core/lib/index.ts", "export { u } from '~/utils';"),
+        (
+            "core/lib/index.ts",
+            "export { u } from '~/utils';\nexport * from '~/star';",
+        ),
         ("core/utils.ts", "export const u = 1;"),
+        ("core/star.ts", "export * from './inner';"),
+        ("core/inner.ts", "export const s = 1;"),
         ("app/utils.ts", "export const other = 1;"),
-        ("app/x.ts", "import { u } from '../core/lib';\n"),
-        ("core/y.ts", "import { u } from './lib';\n"),
+        ("app/star.ts", "export const other = 1;"),
+        ("app/x.ts", "import { u, s } from '../core/lib';\n"),
+        ("core/y.ts", "import { u, s } from './lib';\n"),
     ]);
     let ctx = Context {
         barrel_file: p.dir.path().join("core/lib/index.ts"),
@@ -225,8 +231,8 @@ fn path_mapping_private_to_the_barrel_becomes_relative() {
     assert_eq!(
         contents,
         [
-            "import { u } from '../core/utils';\n",
-            "import { u } from '~/utils';\n"
+            "import { u } from '../core/utils';\nimport { s } from '../core/star';\n",
+            "import { u } from '~/utils';\nimport { s } from '~/star';\n"
         ],
     );
 }
@@ -331,13 +337,18 @@ fn narrowed_type_import_stays_a_type_import() {
 
 #[test]
 fn reports_namespace_imports_and_reexports_without_touching_them() {
-    let source = "import * as Lib from '../lib';\nexport { a, b as c } from '../lib';\nexport * from '../lib';\n";
+    let source = "import * as Lib from '../lib';\nexport { a, b as c } from '../lib';\nexport * from '../lib';\nexport type { a } from '../lib';\n";
     let x = reap_consumer(source);
     assert_eq!(x.content, source);
     assert_eq!(x.imports_rewritten, 0);
     assert_eq!(
         x.skipped,
-        ["import * as Lib", "export { a, b }", "export *"]
+        [
+            "import * as Lib",
+            "export { a, b }",
+            "export *",
+            "export type { a }"
+        ]
     );
 }
 

@@ -47,20 +47,17 @@ fn expected_output_type_checks() {
         configs.push(config);
     }
 
-    for config in configs {
-        let output = Command::new("npx")
-            .args(["--yes", "-p", "typescript@5.9", "tsc", "-p"])
-            .arg(&config)
-            .output()
-            .expect("npx is required");
-        assert!(
-            output.status.success(),
-            "{}:\n{}{}",
-            config.display(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr),
-        );
-    }
+    let output = Command::new("npx")
+        .args(["--yes", "-p", "typescript@5.9", "tsc", "--build"])
+        .args(&configs)
+        .output()
+        .expect("npx is required");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
 }
 
 /// Copies `.ts` sources, taking each consumer's content from its `.expected`.
