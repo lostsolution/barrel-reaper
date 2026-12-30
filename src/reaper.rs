@@ -1,135 +1,170 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use oxc_span::Span;
-
 use crate::exports::BarrelExport;
 use crate::imports::{BarrelImport, BarrelImportStatement};
-use crate::path::{get_import_path, is_relative_specifier};
-use crate::{Context, ReapedFile, SymbolKind};
+use crate::path::{explicit_suffix, get_import_path, in_node_modules, is_relative_specifier};
+use crate::resolver::ModuleResolver;
+use crate::{ReapedFile, SymbolKind};
 
+/// Replaces each barrel import where it stands. Everything around it is kept,
+/// so shebangs, `'use client'`, header comments and code sharing its line survive.
 pub fn rewrite(
     file_path: PathBuf,
     source: &str,
     statements: &[BarrelImportStatement],
     exports: &HashMap<String, BarrelExport>,
-    ctx: &Context,
+    resolver: &ModuleResolver,
 ) -> ReapedFile {
-    let mut spans: Vec<Span> = Vec::with_capacity(statements.len());
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut content = String::with_capacity(source.len());
+    let mut cursor = 0;
     let mut imports_rewritten = 0;
     let mut unresolved: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
 
     for stmt in statements {
-        let any_resolvable = stmt
-            .imports
-            .iter()
-            .any(|imp| resolves(ctx, exports, &imp.import_name));
+        skipped.extend(stmt.reexport.clone());
+
+        let mut lines = Vec::with_capacity(stmt.imports.len());
+        let mut kept = Vec::new();
+        for imp in &stmt.imports {
+            if imp.kind == SymbolKind::Namespace {
+                skipped.push(format!("import {}", imp.span.source_text(source)));
+                kept.push(imp);
+                continue;
+            }
+            match direct_import(imp, stmt, exports, &file_path, resolver) {
+                Some(line) => lines.push(line),
+                None => {
+                    unresolved.push(imp.import_name.clone());
+                    kept.push(imp);
+                }
+            }
+        }
 
         // Leave the statement intact when nothing resolves: the consumer
         // stays as-broken-as-before, and dropping it would only mask the
         // mismatch. Names still flow into `unresolved` for the CLI.
-        if !any_resolvable {
-            unresolved.extend(stmt.imports.iter().map(|i| i.import_name.clone()));
+        if lines.is_empty() {
             continue;
         }
-
-        spans.push(expand_to_line_end(source, stmt.span));
-        for imp in &stmt.imports {
-            match exports.get(&imp.import_name) {
-                Some(export) if can_rewrite(ctx, export) => {
-                    if imports_rewritten > 0 {
-                        content.push('\n');
-                    }
-                    content.push_str(&format_import(imp, export, &file_path, ctx));
-                    imports_rewritten += 1;
-                }
-                _ => unresolved.push(imp.import_name.clone()),
-            }
+        imports_rewritten += lines.len();
+        if !kept.is_empty() {
+            lines.push(narrowed_import(source, stmt, &kept));
         }
-    }
-    spans.sort_by_key(|s| s.start);
-    let body = remove_spans(source, &spans);
 
-    if imports_rewritten > 0 {
-        content.push('\n');
+        content.push_str(&source[cursor..stmt.span.start as usize]);
+        content.push_str(&lines.join(newline));
+        cursor = stmt.span.end as usize;
     }
-    content.push_str(&body);
+    content.push_str(&source[cursor..]);
 
     ReapedFile {
         file_path,
         content,
         imports_rewritten,
         unresolved,
+        skipped,
+        syntax_error: false,
+        write_error: None,
     }
 }
 
-/// With a resolved target we can always render a path (alias path if the
-/// target is inside the barrel, otherwise consumer-relative). Without one,
-/// alias mode can still emit the stored `source_path` — but only if it's a
-/// bare-package-style specifier; a relative literal would be wrong to paste
-/// into the consumer.
-fn can_rewrite(ctx: &Context, export: &BarrelExport) -> bool {
-    if export.source_file_path.is_some() {
-        return true;
-    }
-    ctx.barrel_alias.is_some() && !is_relative_specifier(&export.source_path)
-}
-
-fn resolves(ctx: &Context, exports: &HashMap<String, BarrelExport>, name: &str) -> bool {
-    exports.get(name).is_some_and(|e| can_rewrite(ctx, e))
-}
-
-fn format_import(
-    imp: &BarrelImport,
-    export: &BarrelExport,
-    from_file: &Path,
-    ctx: &Context,
-) -> String {
-    // Use the resolved target (consumer-relative) whenever the stored
-    // `source_path` isn't a valid specifier to paste into the consumer: in
-    // relative mode always, in alias mode when the target lives outside the
-    // barrel's alias space (`source_path` kept its relative literal).
-    let use_target = ctx.barrel_alias.is_none() || is_relative_specifier(&export.source_path);
-    let source_path = match &export.source_file_path {
-        Some(target) if use_target => get_import_path(from_file, target),
-        _ => export.source_path.clone(),
+/// `stmt` reduced to the specifiers in `kept`. Reuses the source text, so
+/// quotes, renames and import attributes stay as written.
+fn narrowed_import(source: &str, stmt: &BarrelImportStatement, kept: &[&BarrelImport]) -> String {
+    let texts = |named: bool| {
+        kept.iter()
+            .filter(move |imp| (imp.kind == SymbolKind::Named) == named)
+            .map(|imp| imp.span.source_text(source))
+            .collect::<Vec<_>>()
     };
+    let mut clauses: Vec<String> = texts(false).into_iter().map(String::from).collect();
+    let named = texts(true);
+    if !named.is_empty() {
+        clauses.push(format!("{{ {} }}", named.join(", ")));
+    }
+    let type_prefix = if stmt.type_only { "type " } else { "" };
+    let tail = &source[stmt.specifier_span.start as usize..stmt.span.end as usize];
+    format!("import {type_prefix}{} from {tail}", clauses.join(", "))
+}
+
+/// The import that bypasses the barrel, or `None` when there isn't a valid one.
+fn direct_import(
+    imp: &BarrelImport,
+    stmt: &BarrelImportStatement,
+    exports: &HashMap<String, BarrelExport>,
+    from_file: &Path,
+    resolver: &ModuleResolver,
+) -> Option<String> {
+    let export = exports.get(&imp.import_name)?;
+    // A module inside the barrel may import its own export through the barrel.
+    if export.source_file_path.as_deref() == Some(from_file) {
+        return None;
+    }
+    let specifier = import_specifier(export, stmt, from_file, resolver)?;
+    Some(format_import(imp, export, &specifier))
+}
+
+/// The module specifier `from_file` should import `export` from, or `None`
+/// when no correct one can be written.
+fn import_specifier(
+    export: &BarrelExport,
+    stmt: &BarrelImportStatement,
+    from_file: &Path,
+    resolver: &ModuleResolver,
+) -> Option<String> {
+    let specifier = &export.source_path;
+    let Some(target) = &export.source_file_path else {
+        // A relative literal is relative to the barrel, not to the consumer.
+        return export.verbatim.then(|| specifier.clone());
+    };
+    let extension = stmt.explicit_extension.as_deref();
+    let suffix = extension.map_or("", |ext| explicit_suffix(target, ext));
+    let relative = || format!("{}{suffix}", get_import_path(from_file, target));
+    let reaches_target =
+        |specifier: &str| resolver.resolve(specifier, from_file).as_ref() == Some(target);
+
+    if export.verbatim {
+        // `~/utils` may map elsewhere under the consumer's own tsconfig.
+        // Packages keep their name regardless: a path into `node_modules` is
+        // never right.
+        let usable = in_node_modules(target) || reaches_target(specifier);
+        return Some(if usable {
+            specifier.clone()
+        } else {
+            relative()
+        });
+    }
+    if is_relative_specifier(specifier) {
+        return Some(relative());
+    }
+    // The alias can reach the barrel but not the files behind it, for example
+    // when a package's `exports` only lists its entry point. A consumer that
+    // already uses a relative path isn't bound by that.
+    let aliased = format!("{specifier}{suffix}");
+    if reaches_target(&aliased) {
+        Some(aliased)
+    } else {
+        stmt.relative.then(relative)
+    }
+}
+
+fn format_import(imp: &BarrelImport, export: &BarrelExport, specifier: &str) -> String {
     let type_prefix = if imp.type_import { "type " } else { "" };
+    let local = imp.local_name.as_deref().unwrap_or(&imp.import_name);
+    let imported = &export.imported_name;
 
-    match export.kind {
-        SymbolKind::Default => {
-            let local = imp.local_name.as_deref().unwrap_or(&imp.import_name);
-            format!("import {type_prefix}{local} from '{source_path}';")
-        }
-        SymbolKind::Named => {
-            let binding = match &imp.local_name {
-                Some(local) => format!("{} as {local}", imp.import_name),
-                None => imp.import_name.clone(),
-            };
-            format!("import {type_prefix}{{ {binding} }} from '{source_path}';")
-        }
-    }
-}
-
-/// Swallow the trailing newline so removing the statement doesn't leave a
-/// blank line behind.
-fn expand_to_line_end(source: &str, span: Span) -> Span {
-    let end = span.end as usize;
-    let new_end = source[end..]
-        .find('\n')
-        .map_or(source.len(), |i| end + i + 1);
-    Span::new(span.start, new_end as u32)
-}
-
-/// Assumes `spans` is sorted ascending and non-overlapping.
-fn remove_spans(source: &str, spans: &[Span]) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut cursor = 0;
-    for span in spans {
-        out.push_str(&source[cursor..span.start as usize]);
-        cursor = span.end as usize;
-    }
-    out.push_str(&source[cursor..]);
-    out
+    let binding = match export.kind {
+        SymbolKind::Default => local.to_string(),
+        SymbolKind::Namespace => format!("* as {local}"),
+        SymbolKind::Named if imported == local => format!("{{ {local} }}"),
+        SymbolKind::Named => format!("{{ {imported} as {local} }}"),
+    };
+    format!("import {type_prefix}{binding} from '{specifier}';")
 }

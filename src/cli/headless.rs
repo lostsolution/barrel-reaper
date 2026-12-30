@@ -14,10 +14,6 @@ pub fn run(args: &Args) -> Result<()> {
         args.root_dir.join(&args.barrel_file)
     };
 
-    if !barrel_file.exists() {
-        bail!("barrel file not found: {}", barrel_file.display());
-    }
-
     let ctx = Context {
         barrel_file,
         barrel_alias: args.barrel_alias.clone(),
@@ -28,7 +24,7 @@ pub fn run(args: &Args) -> Result<()> {
     };
 
     let started = Instant::now();
-    let results = reap(&ctx);
+    let results = reap(&ctx)?;
     let elapsed = started.elapsed();
 
     let stderr_tty = std::io::stderr().is_terminal();
@@ -36,7 +32,7 @@ pub fn run(args: &Args) -> Result<()> {
 
     if args.verbose {
         for r in &results {
-            if r.imports_rewritten == 0 {
+            if r.imports_rewritten == 0 || r.write_error.is_some() {
                 continue;
             }
             let display = r
@@ -48,23 +44,46 @@ pub fn run(args: &Args) -> Result<()> {
     }
 
     let mut warnings = 0usize;
+    let mut write_failures = 0usize;
     for r in &results {
-        for name in &r.unresolved {
-            let display = r
-                .file_path
-                .strip_prefix(&ctx.root_dir)
-                .unwrap_or(&r.file_path);
+        let display = r
+            .file_path
+            .strip_prefix(&ctx.root_dir)
+            .unwrap_or(&r.file_path)
+            .display();
+        if let Some(err) = &r.write_error {
+            writeln!(stderr, "error: {display}: could not write: {err}")?;
+            write_failures += 1;
+        }
+        if r.syntax_error {
             writeln!(
                 stderr,
-                "warning: {}: could not rewrite '{name}' (missing from barrel or unresolvable source)",
-                display.display()
+                "warning: {display}: skipped, the file has syntax errors"
             )?;
             warnings += 1;
         }
+        for name in &r.unresolved {
+            writeln!(
+                stderr,
+                "warning: {display}: could not rewrite '{name}' (not exported by the barrel, not importable from here, or defined in this file)",
+            )?;
+        }
+        for usage in &r.skipped {
+            writeln!(
+                stderr,
+                "warning: {display}: `{usage}` still uses the barrel (not supported)",
+            )?;
+        }
+        warnings += r.unresolved.len() + r.skipped.len();
     }
 
-    let reaped_files = results.iter().filter(|r| r.imports_rewritten > 0).count();
-    let total_imports: usize = results.iter().map(|r| r.imports_rewritten).sum();
+    let reaped = || {
+        results
+            .iter()
+            .filter(|r| r.imports_rewritten > 0 && r.write_error.is_none())
+    };
+    let reaped_files = reaped().count();
+    let total_imports: usize = reaped().map(|r| r.imports_rewritten).sum();
     let verb = if ctx.dry_run { "would reap" } else { "reaped" };
     let warn_suffix = if warnings > 0 {
         format!(
@@ -87,5 +106,8 @@ pub fn run(args: &Args) -> Result<()> {
         writeln!(stderr, "{summary}")?;
     }
 
+    if write_failures > 0 {
+        bail!("{write_failures} file(s) could not be written");
+    }
     Ok(())
 }

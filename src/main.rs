@@ -5,10 +5,13 @@ use clap::Parser;
 
 fn main() -> ExitCode {
     let mut args = Args::parse();
-    if !args.root_dir.is_absolute()
-        && let Ok(abs) = std::fs::canonicalize(&args.root_dir)
-    {
-        args.root_dir = abs;
+    match dunce::canonicalize(&args.root_dir) {
+        Ok(abs) => args.root_dir = abs,
+        Err(err) => {
+            let dir = args.root_dir.display();
+            eprintln!("error: cannot read root directory {dir}: {err}");
+            return ExitCode::FAILURE;
+        }
     }
 
     match cli::headless::run(&args) {

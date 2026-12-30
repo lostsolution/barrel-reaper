@@ -20,7 +20,7 @@ fn ctx(barrel: &str, alias: Option<&str>, glob: &str) -> Context {
 }
 
 fn assert_reap_matches(ctx: &Context, expected_path: &str) {
-    let results = reap(ctx);
+    let results = reap(ctx).unwrap();
     assert_eq!(results.len(), 1, "expected exactly one rewritten file");
     let expected = fs::read_to_string(expected_path).unwrap();
     assert_eq!(results[0].content, expected);
@@ -48,7 +48,7 @@ fn full_suite_via_relative() -> Context {
 
 fn collected_exports() -> HashMap<String, BarrelExport> {
     let ctx = full_suite_via_alias();
-    collect_exports(&ctx.barrel_file, &ctx, &ModuleResolver::new())
+    collect_exports(&ctx.barrel_file, &ctx, &ModuleResolver::new()).unwrap()
 }
 
 #[test]
@@ -81,10 +81,10 @@ fn barrel_default_export_is_recorded() {
 }
 
 #[test]
-fn namespace_reexport_is_named() {
+fn namespace_reexport_is_a_namespace() {
     let exports = collected_exports();
     let module_a = exports.get("ModuleA").expect("ModuleA missing");
-    assert_eq!(module_a.kind, SymbolKind::Named);
+    assert_eq!(module_a.kind, SymbolKind::Namespace);
     assert_eq!(module_a.source_path, "@barrel/module-a");
 }
 
@@ -94,12 +94,13 @@ fn renamed_named_reexport_keys_by_published_name() {
     assert!(exports.contains_key("b1Renamed"));
     assert!(exports.contains_key("b2Renamed"));
     assert_eq!(exports["b1Renamed"].kind, SymbolKind::Named);
+    assert_eq!(exports["b1Renamed"].imported_name, "b1");
 }
 
 #[test]
 fn finds_imports_via_alias() {
     let ctx = full_suite_via_alias();
-    let infos = find_barrel_imports(&ctx, &ModuleResolver::new());
+    let infos = find_barrel_imports(&ctx, &ModuleResolver::new()).unwrap();
 
     assert_eq!(infos.len(), 1);
     let info = &infos[0];
@@ -123,7 +124,7 @@ fn finds_imports_via_alias() {
 #[test]
 fn finds_imports_via_relative_paths() {
     let ctx = full_suite_via_relative();
-    let infos = find_barrel_imports(&ctx, &ModuleResolver::new());
+    let infos = find_barrel_imports(&ctx, &ModuleResolver::new()).unwrap();
 
     assert_eq!(infos.len(), 1);
     let info = &infos[0];
@@ -135,7 +136,7 @@ fn finds_imports_via_relative_paths() {
 #[test]
 fn renamed_named_import_records_local_alias() {
     let ctx = full_suite_via_alias();
-    let infos = find_barrel_imports(&ctx, &ModuleResolver::new());
+    let infos = find_barrel_imports(&ctx, &ModuleResolver::new()).unwrap();
     let imports = all_specifiers(&infos[0]);
     let renamed = imports
         .iter()
@@ -148,7 +149,7 @@ fn renamed_named_import_records_local_alias() {
 #[test]
 fn unrenamed_named_import_has_no_local_alias() {
     let ctx = full_suite_via_alias();
-    let infos = find_barrel_imports(&ctx, &ModuleResolver::new());
+    let infos = find_barrel_imports(&ctx, &ModuleResolver::new()).unwrap();
     let imports = all_specifiers(&infos[0]);
     let plain = imports
         .iter()
@@ -290,7 +291,8 @@ fn consumer_with_zero_resolvable_imports_is_flagged() {
         "tests/fixtures/unresolved/barrel/index.ts",
         None,
         "fixtures/unresolved/consumer/**",
-    ));
+    ))
+    .unwrap();
 
     assert_eq!(results.len(), 1, "expected the consumer to be returned");
     let r = &results[0];
@@ -312,7 +314,8 @@ fn relative_mode_flags_unresolvable_source() {
         "tests/fixtures/unresolvable-source/barrel/index.ts",
         None,
         "fixtures/unresolvable-source/consumer/**",
-    ));
+    ))
+    .unwrap();
 
     assert_eq!(results.len(), 1);
     let r = &results[0];
@@ -324,30 +327,27 @@ fn relative_mode_flags_unresolvable_source() {
 }
 
 /// Partial case — `foo` resolves, `missing` doesn't. Resolvable names are
-/// rewritten as direct imports, the barrel statement is dropped, and the
-/// unresolved name is flagged. The consumer body's reference to `missing`
-/// will fail type-checking — but it was going to fail anyway (the name was
-/// never exported), and the CLI warning points at the cause.
+/// rewritten as direct imports, and the barrel import is narrowed to the
+/// unresolved name, which is also flagged. Nothing the consumer imported is
+/// ever deleted, even when the tool fails to collect a valid export.
 #[test]
 fn consumer_with_partially_unresolvable_import_is_rewritten_and_flagged() {
     let results = reap(&ctx(
         "tests/fixtures/unresolved/barrel/index.ts",
         None,
         "fixtures/unresolved/consumer-partial/**",
-    ));
+    ))
+    .unwrap();
 
     assert_eq!(results.len(), 1);
     let r = &results[0];
     assert_eq!(r.imports_rewritten, 1);
     assert_eq!(r.unresolved, vec!["missing".to_string()]);
     assert!(
-        r.content.contains("import { foo } from"),
-        "expected direct import for resolved name, got:\n{}",
-        r.content,
-    );
-    assert!(
-        !r.content.contains("'../barrel'"),
-        "expected original barrel statement to be dropped, got:\n{}",
+        r.content.starts_with(
+            "import { foo } from '../barrel/index';\nimport { missing } from '../barrel';\n"
+        ),
+        "got:\n{}",
         r.content,
     );
 }

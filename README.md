@@ -17,7 +17,7 @@ cargo install --path .
 
 ## Usage
 
-```
+```text
 Usage: barrel-reaper [OPTIONS] --barrel-file <PATH>
 
 Options:
@@ -27,6 +27,7 @@ Options:
       --root-dir <DIR>        Project root [default: .]
   -d, --dry-run               Compute rewrites without writing to disk
   -v, --verbose               Print each reaped file path
+      --debug                 Emit per-stage counts and per-file miss diagnostics
   -h, --help                  Print help
   -V, --version               Print version
 ```
@@ -53,6 +54,10 @@ workspace packages are symlinked under `node_modules`. Without this, bare
 aliases like `@scope/pkg` can't be resolved and those imports are silently
 treated as non-barrel.
 
+The alias must also reach the files behind the barrel, for example
+`"@lib/*": ["./src/lib/*"]` in `paths` or `"./*"` in a package's `exports`.
+Imports that can't be rewritten to a working path are kept and reported.
+
 If reaper finds fewer files than expected, run with `--debug`:
 
 ```sh
@@ -67,17 +72,26 @@ workspace package.
 
 ## Library
 
-```rust
-use barrel_reaper::{reap, Context};
+```rust,no_run
+use barrel_reaper::{reap, Context, ReapError};
 use std::path::PathBuf;
 
-let results = reap(&Context {
-    barrel_file:   PathBuf::from("src/lib/index.ts"),
-    barrel_alias: Some("@lib".into()),
-    search_glob:  Some("src/**".into()),
-    root_dir:     PathBuf::from("."),
-    dry_run:      false,
-});
+fn main() -> Result<(), ReapError> {
+    let files = reap(&Context {
+        barrel_file:  PathBuf::from("src/lib/index.ts"),
+        barrel_alias: Some("@lib".into()),
+        search_glob:  Some("src/**".into()),
+        root_dir:     PathBuf::from("."),
+        dry_run:      false,
+        debug:        false,
+    })?;
+
+    // Problems with one file don't stop the run, so check each result.
+    for file in files.iter().filter(|f| f.write_error.is_some()) {
+        eprintln!("not saved: {}", file.file_path.display());
+    }
+    Ok(())
+}
 ```
 
 ## Development
