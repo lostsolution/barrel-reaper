@@ -49,18 +49,24 @@ pub fn run(args: &Args) -> Result<()> {
 
     let mut warnings = 0usize;
     for r in &results {
+        let display = r
+            .file_path
+            .strip_prefix(&ctx.root_dir)
+            .unwrap_or(&r.file_path)
+            .display();
         for name in &r.unresolved {
-            let display = r
-                .file_path
-                .strip_prefix(&ctx.root_dir)
-                .unwrap_or(&r.file_path);
             writeln!(
                 stderr,
-                "warning: {}: could not rewrite '{name}' (missing from barrel or unresolvable source)",
-                display.display()
+                "warning: {display}: could not rewrite '{name}' (missing from barrel, unresolvable source, or defined in this file)",
             )?;
-            warnings += 1;
         }
+        for usage in &r.skipped {
+            writeln!(
+                stderr,
+                "warning: {display}: `{usage}` still uses the barrel (not supported)",
+            )?;
+        }
+        warnings += r.unresolved.len() + r.skipped.len();
     }
 
     let reaped_files = results.iter().filter(|r| r.imports_rewritten > 0).count();

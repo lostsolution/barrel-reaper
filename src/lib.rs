@@ -38,6 +38,9 @@ pub struct ReapedFile {
     /// Names imported from the barrel that weren't found in its exports.
     /// Callers (CLI, editor integrations) surface these as diagnostics.
     pub unresolved: Vec<String>,
+    /// Barrel usages that are never rewritten, such as `import * as Lib` and
+    /// `export { Foo }`. The file still depends on the barrel through them.
+    pub skipped: Vec<String>,
 }
 
 pub fn reap(ctx: &Context) -> Vec<ReapedFile> {

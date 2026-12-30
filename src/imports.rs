@@ -32,14 +32,22 @@ const DEFAULT_IGNORED_DIRS: &[&str] = &[
 pub struct BarrelImport {
     pub import_name: String,
     pub local_name: Option<String>,
+    /// How the consumer wrote it. `Namespace` can't be split per name.
     pub kind: SymbolKind,
     pub type_import: bool,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone)]
 pub struct BarrelImportStatement {
     pub span: Span,
+    /// The quoted module specifier.
+    pub specifier_span: Span,
+    /// The statement is `import type ...`.
+    pub type_only: bool,
     pub imports: Vec<BarrelImport>,
+    /// Set for `export ... from` statements, which are reported and left as is.
+    pub reexport: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -104,6 +112,7 @@ where
         .build()
         .filter_map(Result::ok)
         .filter(|entry| is_candidate_file(entry, &root, matcher.as_ref()))
+        .filter(|entry| entry.path() != barrel_path)
         .par_bridge()
         .filter_map(|entry| {
             bump(&walked);
@@ -197,19 +206,47 @@ fn extract_barrel_statements(
         .program
         .body
         .iter()
-        .filter_map(|stmt| {
-            let Statement::ImportDeclaration(decl) = stmt else {
-                return None;
-            };
-            if !is_barrel_import(decl.source.value.as_str(), file, resolver, barrel_path) {
+        .filter_map(barrel_statement)
+        .filter(|(specifier, _)| is_barrel_import(specifier, file, resolver, barrel_path))
+        .map(|(_, statement)| statement)
+        .collect()
+}
+
+/// The specifier and shape of a statement that pulls names from a module.
+/// `None` for the rest, including `import './x'`, which names nothing.
+fn barrel_statement<'a>(stmt: &'a Statement<'a>) -> Option<(&'a str, BarrelImportStatement)> {
+    let (source, type_only, imports, reexport) = match stmt {
+        Statement::ImportDeclaration(decl) => {
+            let imports = extract_specifiers(decl);
+            if imports.is_empty() {
                 return None;
             }
-            Some(BarrelImportStatement {
-                span: stmt.span(),
-                imports: extract_specifiers(decl),
-            })
-        })
-        .collect()
+            (&decl.source, decl.import_kind.is_type(), imports, None)
+        }
+        Statement::ExportNamedDeclaration(decl) => {
+            let names: Vec<_> = decl.specifiers.iter().map(|s| s.local.name()).collect();
+            let text = format!("export {{ {} }}", names.join(", "));
+            let type_only = decl.export_kind.is_type();
+            (decl.source.as_ref()?, type_only, Vec::new(), Some(text))
+        }
+        Statement::ExportAllDeclaration(decl) => {
+            let text = match &decl.exported {
+                Some(name) => format!("export * as {}", name.name()),
+                None => "export *".to_string(),
+            };
+            let type_only = decl.export_kind.is_type();
+            (&decl.source, type_only, Vec::new(), Some(text))
+        }
+        _ => return None,
+    };
+    let statement = BarrelImportStatement {
+        span: stmt.span(),
+        specifier_span: source.span,
+        type_only,
+        imports,
+        reexport,
+    };
+    Some((source.value.as_str(), statement))
 }
 
 fn is_barrel_import(
@@ -233,26 +270,32 @@ fn extract_specifiers(decl: &ImportDeclaration) -> Vec<BarrelImport> {
 
     specifiers
         .iter()
-        .filter_map(|spec| match spec {
-            ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => Some(BarrelImport {
+        .map(|spec| match spec {
+            ImportDeclarationSpecifier::ImportDefaultSpecifier(s) => BarrelImport {
                 import_name: "default".to_string(),
                 local_name: Some(s.local.name.to_string()),
                 kind: SymbolKind::Default,
                 type_import: stmt_type_only,
-            }),
+                span: s.span,
+            },
             ImportDeclarationSpecifier::ImportSpecifier(s) => {
                 let imported = s.imported.name();
                 let local = s.local.name.as_str();
-                Some(BarrelImport {
+                BarrelImport {
                     import_name: imported.to_string(),
                     local_name: (local != imported).then(|| local.to_string()),
                     kind: SymbolKind::Named,
                     type_import: stmt_type_only || s.import_kind.is_type(),
-                })
+                    span: s.span,
+                }
             }
-            // `import * as X from barrel` pulls in the whole module;
-            // nothing to split, so we leave it untouched.
-            ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => None,
+            ImportDeclarationSpecifier::ImportNamespaceSpecifier(s) => BarrelImport {
+                import_name: "*".to_string(),
+                local_name: Some(s.local.name.to_string()),
+                kind: SymbolKind::Namespace,
+                type_import: stmt_type_only,
+                span: s.span,
+            },
         })
         .collect()
 }

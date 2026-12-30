@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use oxc_span::Span;
-
 use crate::exports::BarrelExport;
 use crate::imports::{BarrelImport, BarrelImportStatement};
 use crate::path::{get_import_path, in_node_modules, is_relative_specifier};
 use crate::resolver::ModuleResolver;
 use crate::{ReapedFile, SymbolKind};
 
+/// Replaces each barrel import where it stands. Everything around it is kept,
+/// so shebangs, `'use client'`, header comments and code sharing its line survive.
 pub fn rewrite(
     file_path: PathBuf,
     source: &str,
@@ -16,54 +16,96 @@ pub fn rewrite(
     exports: &HashMap<String, BarrelExport>,
     resolver: &ModuleResolver,
 ) -> ReapedFile {
-    let mut spans: Vec<Span> = Vec::with_capacity(statements.len());
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
     let mut content = String::with_capacity(source.len());
+    let mut cursor = 0;
     let mut imports_rewritten = 0;
     let mut unresolved: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
 
     for stmt in statements {
-        let mut rewritten = Vec::with_capacity(stmt.imports.len());
+        skipped.extend(stmt.reexport.clone());
+
+        let mut lines = Vec::with_capacity(stmt.imports.len());
+        let mut kept = Vec::new();
         for imp in &stmt.imports {
-            let direct = exports.get(&imp.import_name).and_then(|export| {
-                let specifier = import_specifier(export, &file_path, resolver)?;
-                Some(format_import(imp, export, &specifier))
-            });
-            match direct {
-                Some(line) => rewritten.push(line),
-                None => unresolved.push(imp.import_name.clone()),
+            if imp.kind == SymbolKind::Namespace {
+                skipped.push(format!("import {}", imp.span.source_text(source)));
+                kept.push(imp);
+                continue;
+            }
+            match direct_import(imp, exports, &file_path, resolver) {
+                Some(line) => lines.push(line),
+                None => {
+                    unresolved.push(imp.import_name.clone());
+                    kept.push(imp);
+                }
             }
         }
 
         // Leave the statement intact when nothing resolves: the consumer
         // stays as-broken-as-before, and dropping it would only mask the
         // mismatch. Names still flow into `unresolved` for the CLI.
-        if rewritten.is_empty() {
+        if lines.is_empty() {
             continue;
         }
-
-        spans.push(expand_to_line_end(source, stmt.span));
-        for line in rewritten {
-            if imports_rewritten > 0 {
-                content.push('\n');
-            }
-            content.push_str(&line);
-            imports_rewritten += 1;
+        imports_rewritten += lines.len();
+        if !kept.is_empty() {
+            lines.push(narrowed_import(source, stmt, &kept));
         }
-    }
-    spans.sort_by_key(|s| s.start);
-    let body = remove_spans(source, &spans);
 
-    if imports_rewritten > 0 {
-        content.push('\n');
+        content.push_str(&source[cursor..stmt.span.start as usize]);
+        content.push_str(&lines.join(newline));
+        cursor = stmt.span.end as usize;
     }
-    content.push_str(&body);
+    content.push_str(&source[cursor..]);
 
     ReapedFile {
         file_path,
         content,
         imports_rewritten,
         unresolved,
+        skipped,
     }
+}
+
+/// `stmt` reduced to the specifiers in `kept`. Reuses the source text, so
+/// quotes, renames and import attributes stay as written.
+fn narrowed_import(source: &str, stmt: &BarrelImportStatement, kept: &[&BarrelImport]) -> String {
+    let texts = |named: bool| {
+        kept.iter()
+            .filter(move |imp| (imp.kind == SymbolKind::Named) == named)
+            .map(|imp| imp.span.source_text(source))
+            .collect::<Vec<_>>()
+    };
+    let mut clauses: Vec<String> = texts(false).into_iter().map(String::from).collect();
+    let named = texts(true);
+    if !named.is_empty() {
+        clauses.push(format!("{{ {} }}", named.join(", ")));
+    }
+    let type_prefix = if stmt.type_only { "type " } else { "" };
+    let tail = &source[stmt.specifier_span.start as usize..stmt.span.end as usize];
+    format!("import {type_prefix}{} from {tail}", clauses.join(", "))
+}
+
+/// The import that bypasses the barrel, or `None` when there isn't a valid one.
+fn direct_import(
+    imp: &BarrelImport,
+    exports: &HashMap<String, BarrelExport>,
+    from_file: &Path,
+    resolver: &ModuleResolver,
+) -> Option<String> {
+    let export = exports.get(&imp.import_name)?;
+    // A module inside the barrel may import its own export through the barrel.
+    if export.source_file_path.as_deref() == Some(from_file) {
+        return None;
+    }
+    let specifier = import_specifier(export, from_file, resolver)?;
+    Some(format_import(imp, export, &specifier))
 }
 
 /// The module specifier `from_file` should import `export` from, or `None`
@@ -104,26 +146,4 @@ fn format_import(imp: &BarrelImport, export: &BarrelExport, specifier: &str) -> 
         SymbolKind::Named => format!("{{ {imported} as {local} }}"),
     };
     format!("import {type_prefix}{binding} from '{specifier}';")
-}
-
-/// Swallow the trailing newline so removing the statement doesn't leave a
-/// blank line behind.
-fn expand_to_line_end(source: &str, span: Span) -> Span {
-    let end = span.end as usize;
-    let new_end = source[end..]
-        .find('\n')
-        .map_or(source.len(), |i| end + i + 1);
-    Span::new(span.start, new_end as u32)
-}
-
-/// Assumes `spans` is sorted ascending and non-overlapping.
-fn remove_spans(source: &str, spans: &[Span]) -> String {
-    let mut out = String::with_capacity(source.len());
-    let mut cursor = 0;
-    for span in spans {
-        out.push_str(&source[cursor..span.start as usize]);
-        cursor = span.end as usize;
-    }
-    out.push_str(&source[cursor..]);
-    out
 }

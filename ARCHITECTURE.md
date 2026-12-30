@@ -51,10 +51,15 @@ run the rewriter.
 
 ## Key design decisions
 
-**Byte spans, not line numbers.** Every removed-statement region is an
-`oxc_span::Span` (byte offsets into the source). We expand each span to the
-end of its line, sort ascending, and splice with a single `&str` walk. No
-`split('\n').filter(...).join('\n')` round-trip; no line-ending fragility.
+**In-place replacement by byte span.** Each barrel import is replaced exactly
+where it stands, using its `oxc_span::Span`, in a single `&str` walk. Nothing
+else in the file moves, so shebangs, `'use client'`, header comments and code
+on the same line survive.
+
+**Never delete what we can't rewrite.** When only some names of an import can
+be rewritten, the rest stay in a narrowed import from the barrel. Namespace
+imports (`import * as Lib`) and consumer re-exports (`export { Foo } from`) are
+left alone and reported in `ReapedFile::skipped`.
 
 **Structs only when state outlives a single call.** Short-lived accumulators
 pass by `&mut` on the stack — no struct needed. Two cases earn the struct:
@@ -141,8 +146,9 @@ scenario directory holds a barrel + one or more consumers, with sibling
 - `unresolved/` — consumers import names the barrel doesn't export. Two
   shapes: `consumer/` (every name unresolved → statement left intact, names
   flagged) and `consumer-partial/` (one name resolves → direct import emitted,
-  the other flagged). Asserts `ReapedFile::unresolved` carries the missing
-  names so the CLI can surface them as `warning:` lines on stderr.
+  the other stays in a narrowed barrel import and is flagged). Asserts
+  `ReapedFile::unresolved` carries the missing names so the CLI can surface
+  them as `warning:` lines on stderr.
 - `unresolvable-source/` — barrel re-exports `X` from a path that doesn't
   resolve on disk. In relative mode we have no absolute target, so we can't
   compute the consumer-relative path; the name is flagged rather than

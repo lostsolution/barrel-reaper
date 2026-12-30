@@ -325,10 +325,9 @@ fn relative_mode_flags_unresolvable_source() {
 }
 
 /// Partial case — `foo` resolves, `missing` doesn't. Resolvable names are
-/// rewritten as direct imports, the barrel statement is dropped, and the
-/// unresolved name is flagged. The consumer body's reference to `missing`
-/// will fail type-checking — but it was going to fail anyway (the name was
-/// never exported), and the CLI warning points at the cause.
+/// rewritten as direct imports, and the barrel import is narrowed to the
+/// unresolved name, which is also flagged. Nothing the consumer imported is
+/// ever deleted, even when the tool fails to collect a valid export.
 #[test]
 fn consumer_with_partially_unresolvable_import_is_rewritten_and_flagged() {
     let results = reap(&ctx(
@@ -342,13 +341,10 @@ fn consumer_with_partially_unresolvable_import_is_rewritten_and_flagged() {
     assert_eq!(r.imports_rewritten, 1);
     assert_eq!(r.unresolved, vec!["missing".to_string()]);
     assert!(
-        r.content.contains("import { foo } from"),
-        "expected direct import for resolved name, got:\n{}",
-        r.content,
-    );
-    assert!(
-        !r.content.contains("'../barrel'"),
-        "expected original barrel statement to be dropped, got:\n{}",
+        r.content.starts_with(
+            "import { foo } from '../barrel/index';\nimport { missing } from '../barrel';\n"
+        ),
+        "got:\n{}",
         r.content,
     );
 }

@@ -242,3 +242,126 @@ fn unresolvable_source_is_flagged_in_alias_mode() {
     assert_eq!(x.content, "import { x } from '@lib';\n");
     assert_eq!(x.unresolved, ["x"]);
 }
+
+// ---------- what surrounds a rewritten import ----------
+
+const LIB: [(&str, &str); 3] = [
+    (
+        "lib/index.ts",
+        "export { a, b } from './m';\nexport { default } from './d';",
+    ),
+    ("lib/m.ts", "export const a = 1;\nexport const b = 2;"),
+    ("lib/d.ts", "export default 1;"),
+];
+
+/// Reaps `source` as a consumer of `LIB`.
+fn reap_consumer(source: &str) -> ReapedFile {
+    let mut files = LIB.to_vec();
+    files.push(("app/x.ts", source));
+    Project::new(&files).reaped("x.ts")
+}
+
+#[test]
+fn keeps_what_precedes_the_import() {
+    let header = "#!/usr/bin/env node\n// @ts-nocheck\n'use client';\nimport z from 'z';\n";
+    let x = reap_consumer(&format!("{header}import {{ a }} from '../lib';\n"));
+    assert_eq!(
+        x.content,
+        format!("{header}import {{ a }} from '../lib/m';\n")
+    );
+}
+
+#[test]
+fn keeps_code_and_comments_sharing_the_line() {
+    let x = reap_consumer("import { a } from '../lib'; const x = 1; /* one\ntwo */\n");
+    assert_eq!(
+        x.content,
+        "import { a } from '../lib/m'; const x = 1; /* one\ntwo */\n"
+    );
+}
+
+#[test]
+fn rewrites_two_barrel_imports_on_one_line() {
+    let x = reap_consumer("import { a } from '../lib'; import { b } from '../lib';");
+    assert_eq!(
+        x.content,
+        "import { a } from '../lib/m'; import { b } from '../lib/m';"
+    );
+}
+
+#[test]
+fn keeps_crlf_line_endings() {
+    let x = reap_consumer("import { a, b } from '../lib';\r\nvoid a;\r\n");
+    assert_eq!(
+        x.content,
+        "import { a } from '../lib/m';\r\nimport { b } from '../lib/m';\r\nvoid a;\r\n",
+    );
+}
+
+// ---------- barrel usages that can't be fully rewritten ----------
+
+#[test]
+fn keeps_namespace_next_to_a_rewritten_default() {
+    let x = reap_consumer("import D, * as Ns from \"../lib\";\n");
+    assert_eq!(
+        x.content,
+        "import D from '../lib/d';\nimport * as Ns from \"../lib\";\n"
+    );
+    assert_eq!(x.skipped, ["import * as Ns"]);
+}
+
+#[test]
+fn narrowed_import_keeps_unresolved_specifiers_as_written() {
+    let x = reap_consumer("import D, { a, type T, u as v } from \"../lib\"\nvoid a;\n");
+    assert_eq!(
+        x.content,
+        "import D from '../lib/d';\nimport { a } from '../lib/m';\nimport { type T, u as v } from \"../lib\"\nvoid a;\n",
+    );
+    assert_eq!(x.unresolved, ["T", "u"]);
+}
+
+#[test]
+fn narrowed_type_import_stays_a_type_import() {
+    let x = reap_consumer("import type { a, T } from '../lib';\n");
+    assert_eq!(
+        x.content,
+        "import type { a } from '../lib/m';\nimport type { T } from '../lib';\n",
+    );
+}
+
+#[test]
+fn reports_namespace_imports_and_reexports_without_touching_them() {
+    let source = "import * as Lib from '../lib';\nexport { a, b as c } from '../lib';\nexport * from '../lib';\n";
+    let x = reap_consumer(source);
+    assert_eq!(x.content, source);
+    assert_eq!(x.imports_rewritten, 0);
+    assert_eq!(
+        x.skipped,
+        ["import * as Lib", "export { a, b }", "export *"]
+    );
+}
+
+#[test]
+fn ignores_side_effect_imports() {
+    let mut files = LIB.to_vec();
+    files.push(("app/x.ts", "import '../lib';\n"));
+    assert!(reap(&Project::new(&files).context()).is_empty());
+}
+
+#[test]
+fn does_not_make_a_module_import_itself() {
+    let p = Project::new(&[
+        ("lib/index.ts", "export * from './m';\nexport * from './n';"),
+        (
+            "lib/m.ts",
+            "import { m, n } from '../lib';\nexport const m = 1;",
+        ),
+        ("lib/n.ts", "export const n = 1;"),
+    ]);
+    let m = p.reaped("m.ts");
+    assert_eq!(
+        m.content,
+        "import { n } from './n';\nimport { m } from '../lib';\nexport const m = 1;",
+    );
+    assert_eq!(m.unresolved, ["m"]);
+}
