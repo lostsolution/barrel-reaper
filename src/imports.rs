@@ -11,7 +11,7 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, Span};
 use rayon::prelude::*;
 
-use crate::path::source_type;
+use crate::path::{is_relative_specifier, source_type};
 use crate::resolver::ModuleResolver;
 use crate::{Context, ReapError, SymbolKind};
 
@@ -47,6 +47,8 @@ pub struct BarrelImportStatement {
     pub specifier_span: Span,
     /// The statement is `import type ...`.
     pub type_only: bool,
+    /// The consumer reached the barrel by a relative path, not by its alias.
+    pub relative: bool,
     /// `js` when the consumer wrote `../lib/index.js`.
     pub explicit_extension: Option<String>,
     pub imports: Vec<BarrelImport>,
@@ -86,11 +88,12 @@ where
     F: Fn(&Path, &str, Option<Vec<BarrelImportStatement>>) -> T + Send + Sync,
     T: Send,
 {
-    let barrel_path = fs::canonicalize(&ctx.barrel_file)
+    let barrel_path = dunce::canonicalize(&ctx.barrel_file)
         .map_err(|err| ReapError::BarrelFile(ctx.barrel_file.clone(), err))?;
     // oxc_resolver's per-file tsconfig walk-up needs absolute paths.
-    // Canonicalizing the root once avoids a syscall per candidate.
-    let root = fs::canonicalize(&ctx.root_dir)
+    // Canonicalizing the root once avoids a syscall per candidate. `dunce`
+    // drops Windows' `\\?\` prefix, as oxc_resolver does, so paths compare equal.
+    let root = dunce::canonicalize(&ctx.root_dir)
         .map_err(|err| ReapError::RootDir(ctx.root_dir.clone(), err))?;
     let needles = build_needles(ctx, &barrel_path);
     let barrel_dir = barrel_path.parent().unwrap_or(&root);
@@ -166,16 +169,27 @@ where
 /// Short strings any file outside the barrel's directory must contain to
 /// import it. The alias catches `@lib`-style imports; the directory name
 /// catches relative ones like `../lib`. The directory is taken both as given
-/// and canonicalized, since a symlink can go by either name.
+/// and canonicalized, since a symlink can go by either name. The enclosing
+/// package's directory covers `../packages/lib` where `main` is the barrel, and
+/// the file name covers a barrel that isn't an `index`.
 ///
 /// Files below the barrel's directory can import it as `.` or `../index`,
 /// so they skip this filter.
 fn build_needles(ctx: &Context, barrel_path: &Path) -> Vec<String> {
     let dir_name = |file: &Path| Some(file.parent()?.file_name()?.to_str()?.to_string());
+    let package_dir = barrel_path
+        .ancestors()
+        .find(|dir| dir.join("package.json").exists())
+        .and_then(|dir| Some(dir.file_name()?.to_str()?.to_string()));
+    let stem = barrel_path
+        .file_stem()
+        .and_then(|stem| Some(stem.to_str()?.to_string()));
     [
         ctx.alias().map(String::from),
         dir_name(&ctx.barrel_file),
         dir_name(barrel_path),
+        package_dir,
+        stem.filter(|stem| stem != "index"),
     ]
     .into_iter()
     .flatten()
@@ -268,16 +282,18 @@ fn barrel_statement<'a>(stmt: &'a Statement<'a>) -> Option<(&'a str, BarrelImpor
         }
         Statement::ExportNamedDeclaration(decl) => {
             let names: Vec<_> = decl.specifiers.iter().map(|s| s.local.name()).collect();
-            let text = format!("export {{ {} }}", names.join(", "));
             let type_only = decl.export_kind.is_type();
+            let type_prefix = if type_only { "type " } else { "" };
+            let text = format!("export {type_prefix}{{ {} }}", names.join(", "));
             (decl.source.as_ref()?, type_only, Vec::new(), Some(text))
         }
         Statement::ExportAllDeclaration(decl) => {
-            let text = match &decl.exported {
-                Some(name) => format!("export * as {}", name.name()),
-                None => "export *".to_string(),
-            };
             let type_only = decl.export_kind.is_type();
+            let type_prefix = if type_only { "type " } else { "" };
+            let text = match &decl.exported {
+                Some(name) => format!("export {type_prefix}* as {}", name.name()),
+                None => format!("export {type_prefix}*"),
+            };
             (&decl.source, type_only, Vec::new(), Some(text))
         }
         _ => return None,
@@ -286,6 +302,7 @@ fn barrel_statement<'a>(stmt: &'a Statement<'a>) -> Option<(&'a str, BarrelImpor
         span: stmt.span(),
         specifier_span: source.span,
         type_only,
+        relative: is_relative_specifier(&source.value),
         explicit_extension: None,
         imports,
         reexport,

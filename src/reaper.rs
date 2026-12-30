@@ -107,8 +107,7 @@ fn direct_import(
     if export.source_file_path.as_deref() == Some(from_file) {
         return None;
     }
-    let extension = stmt.explicit_extension.as_deref();
-    let specifier = import_specifier(export, extension, from_file, resolver)?;
+    let specifier = import_specifier(export, stmt, from_file, resolver)?;
     Some(format_import(imp, export, &specifier))
 }
 
@@ -116,7 +115,7 @@ fn direct_import(
 /// when no correct one can be written.
 fn import_specifier(
     export: &BarrelExport,
-    extension: Option<&str>,
+    stmt: &BarrelImportStatement,
     from_file: &Path,
     resolver: &ModuleResolver,
 ) -> Option<String> {
@@ -125,6 +124,7 @@ fn import_specifier(
         // A relative literal is relative to the barrel, not to the consumer.
         return export.verbatim.then(|| specifier.clone());
     };
+    let extension = stmt.explicit_extension.as_deref();
     let suffix = extension.map_or("", |ext| explicit_suffix(target, ext));
     let relative = || format!("{}{suffix}", get_import_path(from_file, target));
     let reaches_target =
@@ -145,9 +145,14 @@ fn import_specifier(
         return Some(relative());
     }
     // The alias can reach the barrel but not the files behind it, for example
-    // when a package's `exports` only lists its entry point.
+    // when a package's `exports` only lists its entry point. A consumer that
+    // already uses a relative path isn't bound by that.
     let aliased = format!("{specifier}{suffix}");
-    reaches_target(&aliased).then_some(aliased)
+    if reaches_target(&aliased) {
+        Some(aliased)
+    } else {
+        stmt.relative.then(relative)
+    }
 }
 
 fn format_import(imp: &BarrelImport, export: &BarrelExport, specifier: &str) -> String {
