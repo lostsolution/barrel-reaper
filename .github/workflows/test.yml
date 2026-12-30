@@ -3,8 +3,8 @@ name: Tests
 on:
   push:
     branches: [main]
-  # No branch filter: stacked PRs target another PR's branch, not main.
   pull_request:
+    branches: [main]
 
 env:
   CARGO_TERM_COLOR: always
