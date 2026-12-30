@@ -494,6 +494,42 @@ fn keeps_barrel_import_when_the_package_hides_its_files() {
     assert_eq!(x.unresolved, ["a"]);
 }
 
+/// `@lib` is only mapped for `app`. Files elsewhere use relative imports and
+/// must get relative paths back.
+#[test]
+fn relative_consumer_without_the_alias_gets_a_relative_path() {
+    let mut files = LIB.to_vec();
+    files.extend([
+        ("lib/x.ts", "import { a } from '.';"),
+        ("other/y.ts", "import { a } from '../lib';"),
+    ]);
+    let mut p = Project::new(&files);
+    p.alias = Some("@lib".to_string());
+    assert_eq!(p.reaped("x.ts").content, "import { a } from './m';");
+    assert_eq!(p.reaped("y.ts").content, "import { a } from '../lib/m';");
+}
+
+#[test]
+fn finds_consumers_that_never_mention_the_barrel_directory() {
+    let p = Project::new(&[
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":"./pkg/src"}}"#,
+        ),
+        ("pkg/package.json", r#"{"main":"./src/barrel.ts"}"#),
+        ("pkg/src/barrel.ts", "export * from './m';"),
+        ("pkg/src/m.ts", "export const a = 1;"),
+        ("app/base-url.ts", "import { a } from 'barrel';"),
+        ("app/main.ts", "import { a } from '../pkg';"),
+    ]);
+    let ctx = Context {
+        barrel_file: p.dir.path().join("pkg/src/barrel.ts"),
+        ..p.context()
+    };
+    let contents: Vec<_> = reap(&ctx).into_iter().map(|f| f.content).collect();
+    assert_eq!(contents, ["import { a } from '../pkg/src/m';"; 2]);
+}
+
 /// Two packages with the same `src/index.ts` suffix must not be confused.
 #[test]
 fn does_not_match_another_package_with_the_same_layout() {

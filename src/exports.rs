@@ -231,7 +231,7 @@ pub fn collect_exports(
     ctx: &Context,
     resolver: &ModuleResolver,
 ) -> HashMap<String, BarrelExport> {
-    let Ok(barrel) = fs::canonicalize(barrel_file) else {
+    let Ok(barrel) = dunce::canonicalize(barrel_file) else {
         return HashMap::new();
     };
 

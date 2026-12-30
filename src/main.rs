@@ -6,7 +6,7 @@ use clap::Parser;
 fn main() -> ExitCode {
     let mut args = Args::parse();
     if !args.root_dir.is_absolute()
-        && let Ok(abs) = std::fs::canonicalize(&args.root_dir)
+        && let Ok(abs) = dunce::canonicalize(&args.root_dir)
     {
         args.root_dir = abs;
     }

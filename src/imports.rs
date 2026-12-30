@@ -10,6 +10,7 @@ use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
 use rayon::prelude::*;
 
+use crate::path::is_relative_specifier;
 use crate::resolver::ModuleResolver;
 use crate::{Context, SymbolKind};
 
@@ -45,6 +46,8 @@ pub struct BarrelImportStatement {
     pub specifier_span: Span,
     /// The statement is `import type ...`.
     pub type_only: bool,
+    /// The consumer reached the barrel by a relative path, not by its alias.
+    pub relative: bool,
     /// `js` when the consumer wrote `../lib/index.js`.
     pub explicit_extension: Option<String>,
     pub imports: Vec<BarrelImport>,
@@ -80,12 +83,13 @@ where
     F: Fn(&Path, &str, Vec<BarrelImportStatement>) -> Option<T> + Send + Sync,
     T: Send,
 {
-    let Ok(barrel_path) = fs::canonicalize(&ctx.barrel_file) else {
+    let Ok(barrel_path) = dunce::canonicalize(&ctx.barrel_file) else {
         return Vec::new();
     };
     // oxc_resolver's per-file tsconfig walk-up needs absolute paths.
-    // Canonicalizing the root once avoids a syscall per candidate.
-    let Ok(root) = fs::canonicalize(&ctx.root_dir) else {
+    // Canonicalizing the root once avoids a syscall per candidate. `dunce`
+    // drops Windows' `\\?\` prefix, as oxc_resolver does, so paths compare equal.
+    let Ok(root) = dunce::canonicalize(&ctx.root_dir) else {
         return Vec::new();
     };
     let needles = build_needles(ctx, &barrel_path);
@@ -152,16 +156,27 @@ where
 /// Short strings any file outside the barrel's directory must contain to
 /// import it. The alias catches `@lib`-style imports; the directory name
 /// catches relative ones like `../lib`. The directory is taken both as given
-/// and canonicalized, since a symlink can go by either name.
+/// and canonicalized, since a symlink can go by either name. The enclosing
+/// package's directory covers `../packages/lib` where `main` is the barrel, and
+/// the file name covers a barrel that isn't an `index`.
 ///
 /// Files below the barrel's directory can import it as `.` or `../index`,
 /// so they skip this filter.
 fn build_needles(ctx: &Context, barrel_path: &Path) -> Vec<String> {
     let dir_name = |file: &Path| Some(file.parent()?.file_name()?.to_str()?.to_string());
+    let package_dir = barrel_path
+        .ancestors()
+        .find(|dir| dir.join("package.json").exists())
+        .and_then(|dir| Some(dir.file_name()?.to_str()?.to_string()));
+    let stem = barrel_path
+        .file_stem()
+        .and_then(|stem| Some(stem.to_str()?.to_string()));
     [
         ctx.alias().map(String::from),
         dir_name(&ctx.barrel_file),
         dir_name(barrel_path),
+        package_dir,
+        stem.filter(|stem| stem != "index"),
     ]
     .into_iter()
     .flatten()
@@ -254,6 +269,7 @@ fn barrel_statement<'a>(stmt: &'a Statement<'a>) -> Option<(&'a str, BarrelImpor
         span: stmt.span(),
         specifier_span: source.span,
         type_only,
+        relative: is_relative_specifier(&source.value),
         explicit_extension: None,
         imports,
         reexport,

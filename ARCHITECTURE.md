@@ -75,7 +75,8 @@ once. `oxc_resolver` returns absolute, symlink-free paths when given an
 absolute importer, so comparing paths needs no extra syscall per import.
 
 **Fast-string pre-filter.** Before parsing, each candidate file is scanned
-for short needles built from the barrel alias and the barrel directory name.
+for short needles built from the barrel alias and the names of its file, its
+directory and its package's directory.
 Files without a likely barrel import are skipped. In a synthetic 10k-file
 tree (2k importers + 8k noise), the noise files never reach the parser. Files
 below the barrel's directory skip the filter, because they can import the
@@ -108,7 +109,8 @@ writer of a name wins and each file's explicit exports are visited before its
 - Target inside the barrel directory: a consumer-relative path, or an alias path
   when there is an alias. An alias path must resolve to the target from the
   consumer. If it doesn't (a package whose `exports` only lists its entry
-  point), the barrel import is kept and the name is flagged.
+  point), a consumer that imported the barrel by a relative path gets a relative
+  path. For the others the barrel import is kept and the name is flagged.
 - Relative re-export to a file outside it: a consumer-relative path.
 - Non-relative re-export (`react`, `~/utils`): the barrel's own specifier, if
   it is a package or resolves to the same file from the consumer. Otherwise a
