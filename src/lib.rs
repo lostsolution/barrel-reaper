@@ -50,7 +50,7 @@ pub struct ReapedFile {
     /// Barrel usages that are never rewritten, such as `import * as Lib` and
     /// `export { Foo }`. The file still depends on the barrel through them.
     pub skipped: Vec<String>,
-    /// The file mentions the barrel but doesn't parse, so it was left alone.
+    /// The file imports the barrel but doesn't parse, so it was left alone.
     pub syntax_error: bool,
     /// The rewrite is in `content` but couldn't be saved.
     pub write_error: Option<io::Error>,
@@ -61,7 +61,9 @@ pub struct ReapedFile {
 #[derive(Debug)]
 pub enum ReapError {
     BarrelFile(PathBuf, io::Error),
-    /// Empty, not parseable, or re-exporting only modules that don't resolve.
+    /// Exports read from a file that doesn't parse would be incomplete.
+    BarrelSyntax(PathBuf),
+    /// Empty, or re-exporting only modules that don't resolve.
     NoExports(PathBuf),
     RootDir(PathBuf, io::Error),
     SearchGlob(globset::Error),
@@ -72,6 +74,9 @@ impl fmt::Display for ReapError {
         match self {
             Self::BarrelFile(path, err) => {
                 write!(f, "cannot read barrel file {}: {err}", path.display())
+            }
+            Self::BarrelSyntax(path) => {
+                write!(f, "syntax errors in barrel file {}", path.display())
             }
             Self::NoExports(path) => write!(f, "no exports found in {}", path.display()),
             Self::RootDir(path, err) => {
@@ -91,7 +96,7 @@ pub fn reap(ctx: &Context) -> Result<Vec<ReapedFile>, ReapError> {
 
     walk_barrel_candidates(ctx, &resolver, |path, source, statements| {
         let Some(statements) = statements else {
-            return ReapedFile {
+            return Some(ReapedFile {
                 file_path: path.to_path_buf(),
                 content: source.to_string(),
                 imports_rewritten: 0,
@@ -99,7 +104,7 @@ pub fn reap(ctx: &Context) -> Result<Vec<ReapedFile>, ReapError> {
                 skipped: Vec::new(),
                 syntax_error: true,
                 write_error: None,
-            };
+            });
         };
         let mut result =
             reaper::rewrite(path.to_path_buf(), source, &statements, &exports, &resolver);
@@ -108,7 +113,7 @@ pub fn reap(ctx: &Context) -> Result<Vec<ReapedFile>, ReapError> {
         if !ctx.dry_run && result.imports_rewritten > 0 {
             result.write_error = fs::write(&result.file_path, &result.content).err();
         }
-        result
+        Some(result)
     })
 }
 

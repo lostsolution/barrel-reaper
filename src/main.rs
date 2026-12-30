@@ -5,7 +5,7 @@ use clap::Parser;
 
 fn main() -> ExitCode {
     let mut args = Args::parse();
-    match std::fs::canonicalize(&args.root_dir) {
+    match dunce::canonicalize(&args.root_dir) {
         Ok(abs) => args.root_dir = abs,
         Err(err) => {
             let dir = args.root_dir.display();

@@ -24,6 +24,13 @@ pub struct BarrelExport {
     pub verbatim: bool,
 }
 
+/// A module the barrel star-exports under a non-relative specifier.
+#[derive(Clone, Copy)]
+struct Package<'a> {
+    specifier: &'a str,
+    entry: &'a Path,
+}
+
 struct ExportCollector<'a> {
     barrel: &'a Path,
     barrel_dir: &'a Path,
@@ -39,17 +46,21 @@ impl<'a> ExportCollector<'a> {
     ///
     /// `package` is set below an `export * from 'pkg'`. Everything found there
     /// is imported from `pkg` itself, never from the package's inner files.
-    fn collect(&mut self, file: &Path, package: Option<&str>) {
+    /// `~/utils` counts too: `reaper` checks what it means to each consumer.
+    fn collect(&mut self, file: &Path, package: Option<Package>) {
         if !self.visited.insert(file.to_path_buf()) {
             return;
         }
 
-        let Ok(source) = fs::read_to_string(file) else {
-            return;
-        };
+        if let Ok(source) = fs::read_to_string(file) {
+            self.collect_source(&source, file, package);
+        }
+    }
 
+    /// Returns whether `source` parsed without errors.
+    fn collect_source(&mut self, source: &str, file: &Path, package: Option<Package>) -> bool {
         let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &source, source_type(file)).parse();
+        let parsed = Parser::new(&allocator, source, source_type(file)).parse();
 
         let mut stars = Vec::new();
         for stmt in &parsed.program.body {
@@ -82,11 +93,22 @@ impl<'a> ExportCollector<'a> {
             };
             let enters_package =
                 !is_relative_specifier(specifier) && !is_inside(&target, self.barrel_dir);
-            self.collect(&target, package.or(enters_package.then_some(specifier)));
+            let entered = enters_package.then_some(Package {
+                specifier,
+                entry: &target,
+            });
+            self.collect(&target, package.or(entered));
         }
+
+        !parsed.panicked && parsed.errors.is_empty()
     }
 
-    fn collect_named(&mut self, decl: &ExportNamedDeclaration, file: &Path, package: Option<&str>) {
+    fn collect_named(
+        &mut self,
+        decl: &ExportNamedDeclaration,
+        file: &Path,
+        package: Option<Package>,
+    ) {
         if let Some(declaration) = &decl.declaration {
             for name in declaration_names(declaration) {
                 let export = BarrelExport {
@@ -123,7 +145,7 @@ impl<'a> ExportCollector<'a> {
         }
     }
 
-    fn publish(&mut self, name: &str, export: BarrelExport, file: &Path, package: Option<&str>) {
+    fn publish(&mut self, name: &str, export: BarrelExport, file: &Path, package: Option<Package>) {
         // `export *` never re-exports a default.
         if name == "default" && file != self.barrel {
             return;
@@ -131,9 +153,9 @@ impl<'a> ExportCollector<'a> {
         let export = match package {
             Some(package) => BarrelExport {
                 imported_name: name.to_string(),
-                source_path: package.to_string(),
+                source_path: package.specifier.to_string(),
                 kind: SymbolKind::Named,
-                source_file_path: None,
+                source_file_path: Some(package.entry.to_path_buf()),
                 verbatim: true,
             },
             None => export,
@@ -213,9 +235,8 @@ pub fn collect_exports(
     resolver: &ModuleResolver,
 ) -> Result<HashMap<String, BarrelExport>, ReapError> {
     let unreadable = |err| ReapError::BarrelFile(barrel_file.to_path_buf(), err);
-    let barrel = fs::canonicalize(barrel_file).map_err(unreadable)?;
-    // Also rejects a directory, which can be opened but not read.
-    fs::read_to_string(&barrel).map_err(unreadable)?;
+    let barrel = dunce::canonicalize(barrel_file).map_err(unreadable)?;
+    let source = fs::read_to_string(&barrel).map_err(unreadable)?;
 
     let barrel_dir = barrel.parent().unwrap_or(Path::new("")).to_path_buf();
 
@@ -225,10 +246,12 @@ pub fn collect_exports(
         alias: ctx.alias(),
         resolver,
         exports: HashMap::new(),
-        visited: HashSet::new(),
+        visited: HashSet::from([barrel.clone()]),
     };
 
-    collector.collect(&barrel, None);
+    if !collector.collect_source(&source, &barrel, None) {
+        return Err(ReapError::BarrelSyntax(barrel));
+    }
     if collector.exports.is_empty() {
         return Err(ReapError::NoExports(barrel));
     }

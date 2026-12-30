@@ -3,6 +3,8 @@
 
 use std::fs;
 
+use barrel_reaper::imports::find_barrel_imports;
+use barrel_reaper::resolver::ModuleResolver;
 use barrel_reaper::{Context, ReapError, ReapedFile, reap};
 use tempfile::TempDir;
 
@@ -211,11 +213,17 @@ fn path_mapping_private_to_the_barrel_becomes_relative() {
             "app/tsconfig.json",
             r#"{"compilerOptions":{"paths":{"~/*":["./*"]}}}"#,
         ),
-        ("core/lib/index.ts", "export { u } from '~/utils';"),
+        (
+            "core/lib/index.ts",
+            "export { u } from '~/utils';\nexport * from '~/star';",
+        ),
         ("core/utils.ts", "export const u = 1;"),
+        ("core/star.ts", "export * from './inner';"),
+        ("core/inner.ts", "export const s = 1;"),
         ("app/utils.ts", "export const other = 1;"),
-        ("app/x.ts", "import { u } from '../core/lib';\n"),
-        ("core/y.ts", "import { u } from './lib';\n"),
+        ("app/star.ts", "export const other = 1;"),
+        ("app/x.ts", "import { u, s } from '../core/lib';\n"),
+        ("core/y.ts", "import { u, s } from './lib';\n"),
     ]);
     let ctx = Context {
         barrel_file: p.dir.path().join("core/lib/index.ts"),
@@ -226,8 +234,8 @@ fn path_mapping_private_to_the_barrel_becomes_relative() {
     assert_eq!(
         contents,
         [
-            "import { u } from '../core/utils';\n",
-            "import { u } from '~/utils';\n"
+            "import { u } from '../core/utils';\nimport { s } from '../core/star';\n",
+            "import { u } from '~/utils';\nimport { s } from '~/star';\n"
         ],
     );
 }
@@ -332,13 +340,18 @@ fn narrowed_type_import_stays_a_type_import() {
 
 #[test]
 fn reports_namespace_imports_and_reexports_without_touching_them() {
-    let source = "import * as Lib from '../lib';\nexport { a, b as c } from '../lib';\nexport * from '../lib';\n";
+    let source = "import * as Lib from '../lib';\nexport { a, b as c } from '../lib';\nexport * from '../lib';\nexport type { a } from '../lib';\n";
     let x = reap_consumer(source);
     assert_eq!(x.content, source);
     assert_eq!(x.imports_rewritten, 0);
     assert_eq!(
         x.skipped,
-        ["import * as Lib", "export { a, b }", "export *"]
+        [
+            "import * as Lib",
+            "export { a, b }",
+            "export *",
+            "export type { a }"
+        ]
     );
 }
 
@@ -484,6 +497,42 @@ fn keeps_barrel_import_when_the_package_hides_its_files() {
     assert_eq!(x.unresolved, ["a"]);
 }
 
+/// `@lib` is only mapped for `app`. Files elsewhere use relative imports and
+/// must get relative paths back.
+#[test]
+fn relative_consumer_without_the_alias_gets_a_relative_path() {
+    let mut files = LIB.to_vec();
+    files.extend([
+        ("lib/x.ts", "import { a } from '.';"),
+        ("other/y.ts", "import { a } from '../lib';"),
+    ]);
+    let mut p = Project::new(&files);
+    p.alias = Some("@lib".to_string());
+    assert_eq!(p.reaped("x.ts").content, "import { a } from './m';");
+    assert_eq!(p.reaped("y.ts").content, "import { a } from '../lib/m';");
+}
+
+#[test]
+fn finds_consumers_that_never_mention_the_barrel_directory() {
+    let p = Project::new(&[
+        (
+            "tsconfig.json",
+            r#"{"compilerOptions":{"baseUrl":"./pkg/src"}}"#,
+        ),
+        ("pkg/package.json", r#"{"main":"./src/barrel.ts"}"#),
+        ("pkg/src/barrel.ts", "export * from './m';"),
+        ("pkg/src/m.ts", "export const a = 1;"),
+        ("app/base-url.ts", "import { a } from 'barrel';"),
+        ("app/main.ts", "import { a } from '../pkg';"),
+    ]);
+    let ctx = Context {
+        barrel_file: p.dir.path().join("pkg/src/barrel.ts"),
+        ..p.context()
+    };
+    let contents: Vec<_> = reap(&ctx).unwrap().into_iter().map(|f| f.content).collect();
+    assert_eq!(contents, ["import { a } from '../pkg/src/m';"; 2]);
+}
+
 /// Two packages with the same `src/index.ts` suffix must not be confused.
 #[test]
 fn does_not_match_another_package_with_the_same_layout() {
@@ -514,6 +563,12 @@ fn invalid_glob_is_an_error() {
 #[test]
 fn unusable_barrel_is_an_error() {
     let p = Project::new(&[("lib/index.ts", "export const = ;"), ("lib/dir/m.ts", "")]);
+    assert!(matches!(
+        reap(&p.context()),
+        Err(ReapError::BarrelSyntax(_))
+    ));
+
+    fs::write(p.dir.path().join("lib/index.ts"), "").unwrap();
     assert!(matches!(reap(&p.context()), Err(ReapError::NoExports(_))));
 
     let ctx = Context {
@@ -529,6 +584,28 @@ fn file_with_syntax_errors_is_reported_and_left_alone() {
     let x = reap_consumer(source);
     assert!(x.syntax_error);
     assert_eq!(x.content, source);
+}
+
+/// Both a file the parser gives up on and one it recovers from.
+#[test]
+fn syntax_errors_unrelated_to_the_barrel_are_not_reported() {
+    let mut files = LIB.to_vec();
+    files.extend([
+        ("app/gives-up.ts", "// about lib\nconst = ;\n"),
+        ("app/recovers.ts", "// about lib\nlet a; let a;\n"),
+        ("lib/broken.ts", "const = ;\n"),
+    ]);
+    let p = Project::new(&files);
+    assert!(reap(&p.context()).unwrap().is_empty());
+}
+
+#[test]
+fn broken_consumers_are_not_listed_as_barrel_imports() {
+    let mut files = LIB.to_vec();
+    files.push(("app/x.ts", "import { a } from '../lib';\nconst = ;\n"));
+    let p = Project::new(&files);
+    let infos = find_barrel_imports(&p.context(), &ModuleResolver::new()).unwrap();
+    assert!(infos.is_empty());
 }
 
 #[test]

@@ -136,6 +136,7 @@ fn small_project() -> TempDir {
             "app/partial.ts",
             "import { a, nope } from '../lib';\nexport * from '../lib';\n",
         ),
+        ("app/effect.ts", "import '../lib';\n"),
         (
             "app/miss.ts",
             "import { a } from '../lib/gone';\nimport { b } from '../lib/m';\n",
@@ -172,6 +173,10 @@ fn debug_prints_the_outcome_of_each_specifier() {
         "{stderr}"
     );
     assert!(stderr.contains("lib/m.ts\n"), "{stderr}");
+    assert!(
+        stderr.contains("debug skipped: app/effect.ts\n  '../lib' -> "),
+        "{stderr}"
+    );
     assert!(stderr.contains("debug: walked "), "{stderr}");
 }
 
