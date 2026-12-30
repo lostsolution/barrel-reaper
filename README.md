@@ -27,6 +27,7 @@ Options:
       --root-dir <DIR>        Project root [default: .]
   -d, --dry-run               Compute rewrites without writing to disk
   -v, --verbose               Print each reaped file path
+      --debug                 Emit per-stage counts and per-file miss diagnostics
   -h, --help                  Print help
   -V, --version               Print version
 ```
@@ -72,11 +73,12 @@ use barrel_reaper::{reap, Context};
 use std::path::PathBuf;
 
 let results = reap(&Context {
-    barrel_file:   PathBuf::from("src/lib/index.ts"),
+    barrel_file:  PathBuf::from("src/lib/index.ts"),
     barrel_alias: Some("@lib".into()),
     search_glob:  Some("src/**".into()),
     root_dir:     PathBuf::from("."),
     dry_run:      false,
+    debug:        false,
 });
 ```
 

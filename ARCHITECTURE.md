@@ -1,0 +1,133 @@
+# Architecture
+
+## Pipeline
+
+`reap(ctx)` runs `collect_exports` upfront, then streams each consumer file
+through a single parallel pipeline that reads once, rewrites in place, and
+writes back:
+
+```
+                ┌──────────────────┐
+                │ ModuleResolver   │  oxc_resolver in Auto mode —
+                │ (tsconfig-aware) │  per-file tsconfig discovery
+                └────────┬─────────┘
+                         │
+   ┌─────────────────────┼──────────────────────────────────┐
+   ▼                     ▼                                  ▼
+┌──────────────┐  ┌────────────────────────────────────────────┐
+│ exports.rs   │  │ imports::walk_barrel_candidates            │
+│              │  │  (walker → par_bridge → per-file worker)   │
+│ Walk barrel  │  │   ┌──────────┐ ┌──────────┐ ┌──────────┐   │
+│ recursively, │  │   │ read once│→│ parse +  │→│ reaper:: │   │
+│ build symbol │  │   │ + filter │ │ extract  │ │ rewrite  │   │
+│ → source map │  │   │ needles  │ │ stmts    │ │ + write  │   │
+│              │  │   └──────────┘ └──────────┘ └──────────┘   │
+└──────┬───────┘  └────────────────────────┬───────────────────┘
+       └──────────── exports ──────────────┘
+                            ▼
+                     Vec<ReapedFile>
+```
+
+The consumer pipeline is one pass: each worker reads the
+source once and reuses it for both parse and rewrite — no second read. The
+walker itself stays sequential and feeds rayon via `par_bridge`, so CPU work
+starts as soon as the first matching entry is yielded.
+
+`find_barrel_imports` (public, used by tests) is a thin wrapper around the
+same `walk_barrel_candidates` helper with a discovery-only closure; it doesn't
+run the rewriter.
+
+## Module responsibilities
+
+| Module       | Owns                                                      |
+| ------------ | --------------------------------------------------------- |
+| `lib.rs`     | Public surface: `reap`, `Context`, `ReapedFile`, `SymbolKind` |
+| `resolver.rs`| `ModuleResolver` — wraps `oxc_resolver` with `TsconfigDiscovery::Auto` (per-file walk-up) |
+| `exports.rs` | `collect_exports` — recursive walk of the barrel; produces `HashMap<String, BarrelExport>` keyed by published name |
+| `imports.rs` | `walk_barrel_candidates` — shared discovery pipeline. `find_barrel_imports` — public discovery-only wrapper |
+| `reaper.rs`  | `rewrite` — formats new imports from `(source, statements)`, splices them in by byte span |
+| `path.rs`    | Path string helpers. No `Context` coupling |
+| `cli/`       | `Args` and the headless runner: calls `reap`, prints warnings and the summary to stderr. Behind the `cli` feature |
+
+## Key design decisions
+
+**Byte spans, not line numbers.** Every removed-statement region is an
+`oxc_span::Span` (byte offsets into the source). We expand each span to the
+end of its line, sort ascending, and splice with a single `&str` walk. No
+`split('\n').filter(...).join('\n')` round-trip; no line-ending fragility.
+
+**Structs only when state outlives a single call.** Short-lived accumulators
+pass by `&mut` on the stack — no struct needed. Two cases earn the struct:
+`ModuleResolver` caches `oxc_resolver` state across the whole run, and
+`ExportCollector` bundles one barrel walk's cross-call state (`visited`,
+`exports`, plus immutable borrows of `barrel` / `barrel_dir` / `alias` /
+`resolver`) so the recursive methods don't have to thread the same six
+parameters through every call. The public `collect_exports` constructs one,
+runs `&mut self` methods, and moves the populated `HashMap` out.
+
+**Path equality by `Path::ends_with`.** `oxc_resolver` returns absolute paths
+when no tsconfig is in play, but tsconfig-mapped paths in their relative form.
+Rather than canonicalize *every* resolved path (a syscall per import in the
+hot loop), we canonicalize the barrel path once and use component-wise suffix
+matching. False positives would require another file with an identical full
+suffix — vanishingly rare in practice.
+
+**Fast-string pre-filter.** Before parsing, each candidate file is scanned
+for short needles built from the barrel alias and the barrel directory name.
+Files without a likely barrel-import are skipped. In a synthetic 10k-file
+tree (2k importers + 8k noise), the noise files never reach the parser.
+
+**Per-file tsconfig discovery, delegated.** `ModuleResolver` is configured
+with `TsconfigDiscovery::Auto`, which makes `oxc_resolver` walk up from each
+*resolved file* to find the nearest `tsconfig.json` and apply its `paths` /
+`baseUrl` / `extends` / `references`. This means monorepos with multiple
+tsconfigs (different `paths` per package, `extends` chains, project
+references) work without us having to manage a resolver cache by hand. The
+constraint: this only works through `Resolver::resolve_file(file, spec)`,
+not `Resolver::resolve(dir, spec)` — the dir-form API silently ignores
+`Auto` mode.
+
+## Export lookup
+
+Exports are keyed by published name. The import side looks up each requested
+name and inherits its `SymbolKind`, so the default-vs-named *output* shape is
+decided at lookup time. The import-side AST shape (`default as def` is
+technically `Named` in the AST) is intentionally not load-bearing.
+
+## Concurrency
+
+The walker runs sequentially and feeds one `par_bridge` pipeline. Each worker
+does all the work for its file: read, pre-filter, parse, resolve, rewrite,
+write. Directory traversal isn't worth parallelizing for the file counts this
+tool sees.
+
+`ModuleResolver` and the exports `HashMap` are shared by `&` across threads;
+both are `Send + Sync`. `oxc_allocator::Allocator` is `!Send` but is constructed
+fresh inside each closure, so the constraint never escapes a single thread.
+
+## Validation
+
+`tests/reaper.rs` exercises the public API against `tests/fixtures/`. Each
+scenario directory holds a barrel + one or more consumers, with sibling
+`consumer.expected` files asserting byte-for-byte equality after rewrite:
+
+- `full-suite/` — complex barrel exercised both via-alias and via-relative
+- `chained/` — multi-level wildcard re-export chain
+- `nested-reexports/` — named, namespace, specifier-only and out-of-barrel
+  re-exports, some reached through a nested `export *`; via alias and relative
+- `mixed/` — default + named + renamed + type imports in one consumer
+- `monorepo/` — two packages, two tsconfigs; the alias `@core` is *only*
+  defined in the consumer's tsconfig. This is the one that proves per-file
+  tsconfig discovery is working — locking to a single barrel-side tsconfig
+  (the previous behavior) would silently miss every consumer here.
+- `unresolved/` — consumers import names the barrel doesn't export. Two
+  shapes: `consumer/` (every name unresolved → statement left intact, names
+  flagged) and `consumer-partial/` (one name resolves → direct import emitted,
+  the other flagged). Asserts `ReapedFile::unresolved` carries the missing
+  names so the CLI can surface them as `warning:` lines on stderr.
+- `unresolvable-source/` — barrel re-exports `X` from a path that doesn't
+  resolve on disk. In relative mode we have no absolute target, so we can't
+  compute the consumer-relative path; the name is flagged rather than
+  rewritten against a wrong path.
+
+Any output drift on any `.expected` file fails CI.
