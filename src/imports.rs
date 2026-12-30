@@ -225,16 +225,18 @@ fn barrel_statement<'a>(stmt: &'a Statement<'a>) -> Option<(&'a str, BarrelImpor
         }
         Statement::ExportNamedDeclaration(decl) => {
             let names: Vec<_> = decl.specifiers.iter().map(|s| s.local.name()).collect();
-            let text = format!("export {{ {} }}", names.join(", "));
             let type_only = decl.export_kind.is_type();
+            let type_prefix = if type_only { "type " } else { "" };
+            let text = format!("export {type_prefix}{{ {} }}", names.join(", "));
             (decl.source.as_ref()?, type_only, Vec::new(), Some(text))
         }
         Statement::ExportAllDeclaration(decl) => {
-            let text = match &decl.exported {
-                Some(name) => format!("export * as {}", name.name()),
-                None => "export *".to_string(),
-            };
             let type_only = decl.export_kind.is_type();
+            let type_prefix = if type_only { "type " } else { "" };
+            let text = match &decl.exported {
+                Some(name) => format!("export {type_prefix}* as {}", name.name()),
+                None => format!("export {type_prefix}*"),
+            };
             (&decl.source, type_only, Vec::new(), Some(text))
         }
         _ => return None,

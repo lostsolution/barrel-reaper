@@ -337,13 +337,18 @@ fn narrowed_type_import_stays_a_type_import() {
 
 #[test]
 fn reports_namespace_imports_and_reexports_without_touching_them() {
-    let source = "import * as Lib from '../lib';\nexport { a, b as c } from '../lib';\nexport * from '../lib';\n";
+    let source = "import * as Lib from '../lib';\nexport { a, b as c } from '../lib';\nexport * from '../lib';\nexport type { a } from '../lib';\n";
     let x = reap_consumer(source);
     assert_eq!(x.content, source);
     assert_eq!(x.imports_rewritten, 0);
     assert_eq!(
         x.skipped,
-        ["import * as Lib", "export { a, b }", "export *"]
+        [
+            "import * as Lib",
+            "export { a, b }",
+            "export *",
+            "export type { a }"
+        ]
     );
 }
 
