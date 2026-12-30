@@ -52,12 +52,15 @@ impl<'a> ExportCollector<'a> {
             return;
         }
 
-        let Ok(source) = fs::read_to_string(file) else {
-            return;
-        };
+        if let Ok(source) = fs::read_to_string(file) {
+            self.collect_source(&source, file, package);
+        }
+    }
 
+    /// Returns whether `source` parsed without errors.
+    fn collect_source(&mut self, source: &str, file: &Path, package: Option<Package>) -> bool {
         let allocator = Allocator::default();
-        let parsed = Parser::new(&allocator, &source, source_type(file)).parse();
+        let parsed = Parser::new(&allocator, source, source_type(file)).parse();
 
         let mut stars = Vec::new();
         for stmt in &parsed.program.body {
@@ -96,6 +99,8 @@ impl<'a> ExportCollector<'a> {
             });
             self.collect(&target, package.or(entered));
         }
+
+        !parsed.panicked && parsed.errors.is_empty()
     }
 
     fn collect_named(
@@ -231,8 +236,7 @@ pub fn collect_exports(
 ) -> Result<HashMap<String, BarrelExport>, ReapError> {
     let unreadable = |err| ReapError::BarrelFile(barrel_file.to_path_buf(), err);
     let barrel = dunce::canonicalize(barrel_file).map_err(unreadable)?;
-    // Also rejects a directory, which can be opened but not read.
-    fs::read_to_string(&barrel).map_err(unreadable)?;
+    let source = fs::read_to_string(&barrel).map_err(unreadable)?;
 
     let barrel_dir = barrel.parent().unwrap_or(Path::new("")).to_path_buf();
 
@@ -242,10 +246,12 @@ pub fn collect_exports(
         alias: ctx.alias(),
         resolver,
         exports: HashMap::new(),
-        visited: HashSet::new(),
+        visited: HashSet::from([barrel.clone()]),
     };
 
-    collector.collect(&barrel, None);
+    if !collector.collect_source(&source, &barrel, None) {
+        return Err(ReapError::BarrelSyntax(barrel));
+    }
     if collector.exports.is_empty() {
         return Err(ReapError::NoExports(barrel));
     }

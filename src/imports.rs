@@ -67,17 +67,17 @@ pub fn find_barrel_imports(
     resolver: &ModuleResolver,
 ) -> Result<Vec<BarrelImportInfo>, ReapError> {
     walk_barrel_candidates(ctx, resolver, |path, _source, statements| {
-        BarrelImportInfo {
+        Some(BarrelImportInfo {
             file_path: path.to_path_buf(),
-            statements: statements.unwrap_or_default(),
-        }
+            statements: statements?,
+        })
     })
 }
 
 /// Discovery pipeline: walk, fast-string pre-filter, parse, extract barrel
 /// import statements, then hand `(path, source, statements)` to `process`.
 /// Each file is read exactly once; files with no barrel imports are dropped
-/// before `process` runs. `statements` is `None` for a file that mentions the
+/// before `process` runs. `statements` is `None` for a file that imports the
 /// barrel but doesn't parse. Results are sorted by path.
 pub(crate) fn walk_barrel_candidates<T, F>(
     ctx: &Context,
@@ -85,7 +85,7 @@ pub(crate) fn walk_barrel_candidates<T, F>(
     process: F,
 ) -> Result<Vec<T>, ReapError>
 where
-    F: Fn(&Path, &str, Option<Vec<BarrelImportStatement>>) -> T + Send + Sync,
+    F: Fn(&Path, &str, Option<Vec<BarrelImportStatement>>) -> Option<T> + Send + Sync,
     T: Send,
 {
     let barrel_path = dunce::canonicalize(&ctx.barrel_file)
@@ -135,7 +135,8 @@ where
                 return None;
             }
             bump(&needle_passed);
-            let statements = extract_barrel_statements(path, &source, &barrel_path, resolver);
+            let statements =
+                extract_barrel_statements(path, &source, &barrel_path, resolver, &needles);
             if statements.as_ref().is_some_and(Vec::is_empty) {
                 if ctx.debug {
                     let rel = path.strip_prefix(&root).unwrap_or(path);
@@ -146,7 +147,7 @@ where
                 return None;
             }
             bump(&had_barrel);
-            let result = process(path, &source, statements);
+            let result = process(path, &source, statements)?;
             Some((path.to_path_buf(), result))
         })
         .collect();
@@ -200,6 +201,13 @@ fn could_have_barrel_import(source: &str, needles: &[String]) -> bool {
     needles.is_empty() || needles.iter().any(|n| source.contains(n.as_str()))
 }
 
+fn looks_like_barrel_import(source: &str, needles: &[String]) -> bool {
+    source
+        .lines()
+        .filter(|line| line.contains("import") || line.contains("from"))
+        .any(|line| could_have_barrel_import(line, needles))
+}
+
 fn is_candidate_file(entry: &DirEntry, root_dir: &Path, matcher: Option<&GlobMatcher>) -> bool {
     if !entry.file_type().is_some_and(|ft| ft.is_file()) {
         return false;
@@ -232,7 +240,16 @@ fn specifier_outcomes(file: &Path, source: &str, resolver: &ModuleResolver) -> S
     let parsed = Parser::new(&allocator, source, source_type(file)).parse();
 
     let mut out = String::new();
-    for (specifier, _) in parsed.program.body.iter().filter_map(barrel_statement) {
+    if parsed.panicked || !parsed.errors.is_empty() {
+        out.push_str("  has syntax errors\n");
+    }
+    let sources = parsed.program.body.iter().filter_map(|stmt| match stmt {
+        Statement::ImportDeclaration(decl) => Some(&decl.source),
+        Statement::ExportNamedDeclaration(decl) => decl.source.as_ref(),
+        Statement::ExportAllDeclaration(decl) => Some(&decl.source),
+        _ => None,
+    });
+    for specifier in sources.map(|source| source.value.as_str()) {
         let outcome = match resolver.try_resolve(specifier, file) {
             Ok(path) => path.display().to_string(),
             Err(err) => err.to_string(),
@@ -242,20 +259,23 @@ fn specifier_outcomes(file: &Path, source: &str, resolver: &ModuleResolver) -> S
     out
 }
 
-/// `None` when the file has syntax errors: its spans can't be trusted.
+/// `None` when the file imports the barrel but has syntax errors: its spans
+/// can't be trusted.
 fn extract_barrel_statements(
     file: &Path,
     source: &str,
     barrel_path: &Path,
     resolver: &ModuleResolver,
+    needles: &[String],
 ) -> Option<Vec<BarrelImportStatement>> {
     let allocator = Allocator::default();
     let parsed = Parser::new(&allocator, source, source_type(file)).parse();
 
-    if parsed.panicked || !parsed.errors.is_empty() {
-        return None;
+    if parsed.panicked {
+        // There is no syntax tree to ask, so go by the text.
+        return (!looks_like_barrel_import(source, needles)).then(Vec::new);
     }
-    let statements = parsed
+    let statements: Vec<_> = parsed
         .program
         .body
         .iter()
@@ -266,7 +286,7 @@ fn extract_barrel_statements(
             ..statement
         })
         .collect();
-    Some(statements)
+    (parsed.errors.is_empty() || statements.is_empty()).then_some(statements)
 }
 
 /// The specifier and shape of a statement that pulls names from a module.

@@ -3,6 +3,8 @@
 
 use std::fs;
 
+use barrel_reaper::imports::find_barrel_imports;
+use barrel_reaper::resolver::ModuleResolver;
 use barrel_reaper::{Context, ReapError, ReapedFile, reap};
 use tempfile::TempDir;
 
@@ -561,6 +563,12 @@ fn invalid_glob_is_an_error() {
 #[test]
 fn unusable_barrel_is_an_error() {
     let p = Project::new(&[("lib/index.ts", "export const = ;"), ("lib/dir/m.ts", "")]);
+    assert!(matches!(
+        reap(&p.context()),
+        Err(ReapError::BarrelSyntax(_))
+    ));
+
+    fs::write(p.dir.path().join("lib/index.ts"), "").unwrap();
     assert!(matches!(reap(&p.context()), Err(ReapError::NoExports(_))));
 
     let ctx = Context {
@@ -576,6 +584,28 @@ fn file_with_syntax_errors_is_reported_and_left_alone() {
     let x = reap_consumer(source);
     assert!(x.syntax_error);
     assert_eq!(x.content, source);
+}
+
+/// Both a file the parser gives up on and one it recovers from.
+#[test]
+fn syntax_errors_unrelated_to_the_barrel_are_not_reported() {
+    let mut files = LIB.to_vec();
+    files.extend([
+        ("app/gives-up.ts", "// about lib\nconst = ;\n"),
+        ("app/recovers.ts", "// about lib\nlet a; let a;\n"),
+        ("lib/broken.ts", "const = ;\n"),
+    ]);
+    let p = Project::new(&files);
+    assert!(reap(&p.context()).unwrap().is_empty());
+}
+
+#[test]
+fn broken_consumers_are_not_listed_as_barrel_imports() {
+    let mut files = LIB.to_vec();
+    files.push(("app/x.ts", "import { a } from '../lib';\nconst = ;\n"));
+    let p = Project::new(&files);
+    let infos = find_barrel_imports(&p.context(), &ModuleResolver::new()).unwrap();
+    assert!(infos.is_empty());
 }
 
 #[test]
