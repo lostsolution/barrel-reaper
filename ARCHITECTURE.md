@@ -70,17 +70,16 @@ pass by `&mut` on the stack — no struct needed. Two cases earn the struct:
 parameters through every call. The public `collect_exports` constructs one,
 runs `&mut self` methods, and moves the populated `HashMap` out.
 
-**Path equality by `Path::ends_with`.** `oxc_resolver` returns absolute paths
-when no tsconfig is in play, but tsconfig-mapped paths in their relative form.
-Rather than canonicalize *every* resolved path (a syscall per import in the
-hot loop), we canonicalize the barrel path once and use component-wise suffix
-matching. False positives would require another file with an identical full
-suffix — vanishingly rare in practice.
+**Plain path equality.** The barrel path and the search root are canonicalized
+once. `oxc_resolver` returns absolute, symlink-free paths when given an
+absolute importer, so comparing paths needs no extra syscall per import.
 
 **Fast-string pre-filter.** Before parsing, each candidate file is scanned
 for short needles built from the barrel alias and the barrel directory name.
-Files without a likely barrel-import are skipped. In a synthetic 10k-file
-tree (2k importers + 8k noise), the noise files never reach the parser.
+Files without a likely barrel import are skipped. In a synthetic 10k-file
+tree (2k importers + 8k noise), the noise files never reach the parser. Files
+below the barrel's directory skip the filter, because they can import the
+barrel as `.` or `../index`.
 
 **Per-file tsconfig discovery, delegated.** `ModuleResolver` is configured
 with `TsconfigDiscovery::Auto`, which makes `oxc_resolver` walk up from each
@@ -106,8 +105,10 @@ writer of a name wins and each file's explicit exports are visited before its
 
 **Which path a consumer gets:**
 
-- Target inside the barrel directory: an alias path, or a consumer-relative
-  path when there is no alias.
+- Target inside the barrel directory: a consumer-relative path, or an alias path
+  when there is an alias. An alias path must resolve to the target from the
+  consumer. If it doesn't (a package whose `exports` only lists its entry
+  point), the barrel import is kept and the name is flagged.
 - Relative re-export to a file outside it: a consumer-relative path.
 - Non-relative re-export (`react`, `~/utils`): the barrel's own specifier, if
   it is a package or resolves to the same file from the consumer. Otherwise a
@@ -116,6 +117,10 @@ writer of a name wins and each file's explicit exports are visited before its
   its inner files.
 - Relative re-export that doesn't resolve: no path is correct, so the name is
   flagged as unresolved.
+
+Paths are written without an extension unless the consumer spelled one out
+(`../lib/index.js`), as NodeNext requires. A NodeNext consumer that imports the
+barrel through a bare alias gives no such hint and gets extensionless paths.
 
 ## Concurrency
 

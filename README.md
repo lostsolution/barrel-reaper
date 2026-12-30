@@ -54,6 +54,10 @@ workspace packages are symlinked under `node_modules`. Without this, bare
 aliases like `@scope/pkg` can't be resolved and those imports are silently
 treated as non-barrel.
 
+The alias must also reach the files behind the barrel, for example
+`"@lib/*": ["./src/lib/*"]` in `paths` or `"./*"` in a package's `exports`.
+Imports that can't be rewritten to a working path are kept and reported.
+
 If reaper finds fewer files than expected, run with `--debug`:
 
 ```sh

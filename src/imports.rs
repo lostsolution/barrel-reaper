@@ -45,6 +45,8 @@ pub struct BarrelImportStatement {
     pub specifier_span: Span,
     /// The statement is `import type ...`.
     pub type_only: bool,
+    /// `js` when the consumer wrote `../lib/index.js`.
+    pub explicit_extension: Option<String>,
     pub imports: Vec<BarrelImport>,
     /// Set for `export ... from` statements, which are reported and left as is.
     pub reexport: Option<String>,
@@ -86,7 +88,8 @@ where
     let Ok(root) = fs::canonicalize(&ctx.root_dir) else {
         return Vec::new();
     };
-    let needles = build_needles(ctx);
+    let needles = build_needles(ctx, &barrel_path);
+    let barrel_dir = barrel_path.parent().unwrap_or(&root);
     let matcher: Option<GlobMatcher> = ctx
         .search_glob
         .as_deref()
@@ -118,7 +121,7 @@ where
             bump(&walked);
             let path = entry.path();
             let source = fs::read_to_string(path).ok()?;
-            if !could_have_barrel_import(&source, &needles) {
+            if !path.starts_with(barrel_dir) && !could_have_barrel_import(&source, &needles) {
                 return None;
             }
             bump(&needle_passed);
@@ -146,23 +149,23 @@ where
     results
 }
 
-/// Short strings any barrel-importing file must contain. The alias catches
-/// `@lib`-style imports; the parent dir name catches relative imports like
-/// `../lib` (index files are referenced by their folder).
-fn build_needles(ctx: &Context) -> Vec<String> {
-    let mut needles = Vec::with_capacity(2);
-    if let Some(alias) = &ctx.barrel_alias {
-        needles.push(alias.clone());
-    }
-    if let Some(name) = ctx
-        .barrel_file
-        .parent()
-        .and_then(Path::file_name)
-        .and_then(|n| n.to_str())
-    {
-        needles.push(name.to_string());
-    }
-    needles
+/// Short strings any file outside the barrel's directory must contain to
+/// import it. The alias catches `@lib`-style imports; the directory name
+/// catches relative ones like `../lib`. The directory is taken both as given
+/// and canonicalized, since a symlink can go by either name.
+///
+/// Files below the barrel's directory can import it as `.` or `../index`,
+/// so they skip this filter.
+fn build_needles(ctx: &Context, barrel_path: &Path) -> Vec<String> {
+    let dir_name = |file: &Path| Some(file.parent()?.file_name()?.to_str()?.to_string());
+    [
+        ctx.alias().map(String::from),
+        dir_name(&ctx.barrel_file),
+        dir_name(barrel_path),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
 }
 
 fn could_have_barrel_import(source: &str, needles: &[String]) -> bool {
@@ -175,7 +178,10 @@ fn is_candidate_file(entry: &DirEntry, root_dir: &Path, matcher: Option<&GlobMat
     }
     let path = entry.path();
     let ext = path.extension().and_then(|e| e.to_str());
-    if !matches!(ext, Some("ts" | "tsx" | "js" | "jsx")) {
+    if !matches!(
+        ext,
+        Some("ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs")
+    ) {
         return false;
     }
     if path
@@ -208,7 +214,10 @@ fn extract_barrel_statements(
         .iter()
         .filter_map(barrel_statement)
         .filter(|(specifier, _)| is_barrel_import(specifier, file, resolver, barrel_path))
-        .map(|(_, statement)| statement)
+        .map(|(specifier, statement)| BarrelImportStatement {
+            explicit_extension: explicit_extension(specifier, barrel_path),
+            ..statement
+        })
         .collect()
 }
 
@@ -243,10 +252,21 @@ fn barrel_statement<'a>(stmt: &'a Statement<'a>) -> Option<(&'a str, BarrelImpor
         span: stmt.span(),
         specifier_span: source.span,
         type_only,
+        explicit_extension: None,
         imports,
         reexport,
     };
     Some((source.value.as_str(), statement))
+}
+
+/// Only counts when the specifier names the barrel file, so that an alias
+/// like `chart.js` isn't mistaken for a path with an extension.
+fn explicit_extension(specifier: &str, barrel_path: &Path) -> Option<String> {
+    let specifier = Path::new(specifier);
+    if specifier.file_stem() != barrel_path.file_stem() {
+        return None;
+    }
+    Some(specifier.extension()?.to_str()?.to_string())
 }
 
 fn is_barrel_import(
@@ -255,11 +275,9 @@ fn is_barrel_import(
     resolver: &ModuleResolver,
     barrel_path: &Path,
 ) -> bool {
-    // oxc_resolver may return absolute (no tsconfig) or relative-to-tsconfig
-    // form (with path mappings). Component-wise suffix match handles both.
     resolver
         .resolve(spec, from_file)
-        .is_some_and(|p| barrel_path.ends_with(&p))
+        .is_some_and(|p| p == barrel_path)
 }
 
 fn extract_specifiers(decl: &ImportDeclaration) -> Vec<BarrelImport> {

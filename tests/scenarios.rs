@@ -365,3 +365,135 @@ fn does_not_make_a_module_import_itself() {
     );
     assert_eq!(m.unresolved, ["m"]);
 }
+
+// ---------- finding consumers and resolving modules ----------
+
+#[test]
+fn finds_consumers_inside_the_barrel_directory() {
+    let mut files = LIB.to_vec();
+    files.extend([
+        ("lib/dot.ts", "import { a } from '.';"),
+        ("lib/file.ts", "import { a } from './index';"),
+        ("lib/sub/up.ts", "import { a } from '..';"),
+        ("lib/sub/up-file.ts", "import { a } from '../index';"),
+    ]);
+    let p = Project::new(&files);
+    assert_eq!(p.reaped("dot.ts").content, "import { a } from './m';");
+    assert_eq!(p.reaped("file.ts").content, "import { a } from './m';");
+    assert_eq!(p.reaped("up.ts").content, "import { a } from '../m';");
+    assert_eq!(p.reaped("up-file.ts").content, "import { a } from '../m';");
+}
+
+#[test]
+fn finds_consumers_of_a_barrel_not_named_index() {
+    let p = Project::new(&[
+        ("lib/barrel.ts", "export * from './m';"),
+        ("lib/m.ts", "export const a = 1;"),
+        ("lib/x.ts", "import { a } from './barrel';"),
+    ]);
+    let ctx = Context {
+        barrel_file: p.dir.path().join("lib/barrel.ts"),
+        ..p.context()
+    };
+    assert_eq!(reap(&ctx)[0].content, "import { a } from './m';");
+}
+
+#[test]
+fn alias_may_end_with_a_slash() {
+    let mut files = LIB.to_vec();
+    files.push(("app/x.ts", "import { a } from '@lib';"));
+    let mut p = Project::new(&files).aliased();
+    p.alias = Some("@lib/".to_string());
+    assert_eq!(p.reaped("x.ts").content, "import { a } from '@lib/m';");
+}
+
+#[test]
+fn js_specifiers_resolve_to_typescript_and_keep_an_extension() {
+    let p = Project::new(&[
+        (
+            "lib/index.ts",
+            "export * from './m.js';\nexport * from './n.mjs';",
+        ),
+        ("lib/m.ts", "export const a = 1;"),
+        ("lib/n.mts", "export const n = 1;"),
+        ("app/x.mts", "import { a, n } from '../lib/index.js';\n"),
+        ("app/y.ts", "import { a, n } from '../lib/index.ts';\n"),
+        ("app/z.ts", "import { a, n } from '../lib';\n"),
+    ]);
+    let reaped = |ext: &str| {
+        format!("import {{ a }} from '../lib/m{ext}';\nimport {{ n }} from '../lib/n.mjs';\n")
+    };
+    assert_eq!(p.reaped("x.mts").content, reaped(".js"));
+    assert_eq!(p.reaped("y.ts").content, reaped(".ts"));
+    assert_eq!(p.reaped("z.ts").content, reaped(""));
+}
+
+#[test]
+fn only_script_extensions_are_dropped() {
+    let p = Project::new(&[
+        (
+            "lib/index.ts",
+            "export { default as data } from './data.json';\nexport * from './types';",
+        ),
+        ("lib/data.json", "{}"),
+        ("lib/types.d.ts", "export type T = string;"),
+        ("app/x.ts", "import { data, type T } from '../lib';\n"),
+    ]);
+    assert_eq!(
+        p.reaped("x.ts").content,
+        "import data from '../lib/data.json';\nimport type { T } from '../lib/types';\n",
+    );
+}
+
+/// A workspace package: linked into `node_modules`, and only reachable through
+/// conditional `exports`.
+#[cfg(unix)]
+fn reap_linked_package(exports: &str) -> ReapedFile {
+    let manifest = format!(r#"{{"name":"@s/lib","exports":{exports}}}"#);
+    let p = Project::new(&[
+        ("packages/lib/package.json", manifest.as_str()),
+        ("packages/lib/src/index.ts", "export * from './m';"),
+        ("packages/lib/src/m.ts", "export const a = 1;"),
+        ("node_modules/@s/.keep", ""),
+        ("app/x.ts", "import { a } from '@s/lib';\n"),
+    ]);
+    let root = p.dir.path();
+    std::os::unix::fs::symlink(root.join("packages/lib"), root.join("node_modules/@s/lib"))
+        .unwrap();
+    let ctx = Context {
+        barrel_file: root.join("packages/lib/src/index.ts"),
+        barrel_alias: Some("@s/lib".to_string()),
+        ..p.context()
+    };
+    reap(&ctx).remove(0)
+}
+
+#[cfg(unix)]
+#[test]
+fn rewrites_imports_of_a_linked_package() {
+    let x = reap_linked_package(r#"{".":{"types":"./src/index.ts"},"./*":{"types":"./src/*.ts"}}"#);
+    assert_eq!(x.content, "import { a } from '@s/lib/m';\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn keeps_barrel_import_when_the_package_hides_its_files() {
+    let x = reap_linked_package(r#"{".":{"types":"./src/index.ts"}}"#);
+    assert_eq!(x.content, "import { a } from '@s/lib';\n");
+    assert_eq!(x.unresolved, ["a"]);
+}
+
+/// Two packages with the same `src/index.ts` suffix must not be confused.
+#[test]
+fn does_not_match_another_package_with_the_same_layout() {
+    let p = Project::new(&[
+        ("one/lib/index.ts", "export const a = 1;"),
+        ("two/lib/index.ts", "export const a = 1;"),
+        ("two/x.ts", "import { a } from './lib';"),
+    ]);
+    let ctx = Context {
+        barrel_file: p.dir.path().join("one/lib/index.ts"),
+        ..p.context()
+    };
+    assert!(reap(&ctx).is_empty());
+}

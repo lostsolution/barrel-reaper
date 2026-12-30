@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::exports::BarrelExport;
 use crate::imports::{BarrelImport, BarrelImportStatement};
-use crate::path::{get_import_path, in_node_modules, is_relative_specifier};
+use crate::path::{explicit_suffix, get_import_path, in_node_modules, is_relative_specifier};
 use crate::resolver::ModuleResolver;
 use crate::{ReapedFile, SymbolKind};
 
@@ -38,7 +38,7 @@ pub fn rewrite(
                 kept.push(imp);
                 continue;
             }
-            match direct_import(imp, exports, &file_path, resolver) {
+            match direct_import(imp, stmt, exports, &file_path, resolver) {
                 Some(line) => lines.push(line),
                 None => {
                     unresolved.push(imp.import_name.clone());
@@ -95,6 +95,7 @@ fn narrowed_import(source: &str, stmt: &BarrelImportStatement, kept: &[&BarrelIm
 /// The import that bypasses the barrel, or `None` when there isn't a valid one.
 fn direct_import(
     imp: &BarrelImport,
+    stmt: &BarrelImportStatement,
     exports: &HashMap<String, BarrelExport>,
     from_file: &Path,
     resolver: &ModuleResolver,
@@ -104,7 +105,8 @@ fn direct_import(
     if export.source_file_path.as_deref() == Some(from_file) {
         return None;
     }
-    let specifier = import_specifier(export, from_file, resolver)?;
+    let extension = stmt.explicit_extension.as_deref();
+    let specifier = import_specifier(export, extension, from_file, resolver)?;
     Some(format_import(imp, export, &specifier))
 }
 
@@ -112,6 +114,7 @@ fn direct_import(
 /// when no correct one can be written.
 fn import_specifier(
     export: &BarrelExport,
+    extension: Option<&str>,
     from_file: &Path,
     resolver: &ModuleResolver,
 ) -> Option<String> {
@@ -120,18 +123,29 @@ fn import_specifier(
         // A relative literal is relative to the barrel, not to the consumer.
         return export.verbatim.then(|| specifier.clone());
     };
-    // `~/utils` may map elsewhere under the consumer's own tsconfig. Packages
-    // keep their name regardless: a path into `node_modules` is never right.
-    let usable = if export.verbatim {
-        in_node_modules(target) || resolver.resolve(specifier, from_file).as_ref() == Some(target)
-    } else {
-        !is_relative_specifier(specifier)
-    };
-    Some(if usable {
-        specifier.clone()
-    } else {
-        get_import_path(from_file, target)
-    })
+    let suffix = extension.map_or("", |ext| explicit_suffix(target, ext));
+    let relative = || format!("{}{suffix}", get_import_path(from_file, target));
+    let reaches_target =
+        |specifier: &str| resolver.resolve(specifier, from_file).as_ref() == Some(target);
+
+    if export.verbatim {
+        // `~/utils` may map elsewhere under the consumer's own tsconfig.
+        // Packages keep their name regardless: a path into `node_modules` is
+        // never right.
+        let usable = in_node_modules(target) || reaches_target(specifier);
+        return Some(if usable {
+            specifier.clone()
+        } else {
+            relative()
+        });
+    }
+    if is_relative_specifier(specifier) {
+        return Some(relative());
+    }
+    // The alias can reach the barrel but not the files behind it, for example
+    // when a package's `exports` only lists its entry point.
+    let aliased = format!("{specifier}{suffix}");
+    reaches_target(&aliased).then_some(aliased)
 }
 
 fn format_import(imp: &BarrelImport, export: &BarrelExport, specifier: &str) -> String {

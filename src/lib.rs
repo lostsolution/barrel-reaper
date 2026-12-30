@@ -31,6 +31,15 @@ pub struct Context {
     pub debug: bool,
 }
 
+impl Context {
+    /// The alias without a trailing slash, so `@lib/` works like `@lib`.
+    pub(crate) fn alias(&self) -> Option<&str> {
+        self.barrel_alias
+            .as_deref()
+            .map(|a| a.trim_end_matches('/'))
+    }
+}
+
 pub struct ReapedFile {
     pub file_path: PathBuf,
     pub content: String,

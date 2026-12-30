@@ -223,7 +223,7 @@ pub fn collect_exports(
     let mut collector = ExportCollector {
         barrel: &barrel,
         barrel_dir: &barrel_dir,
-        alias: ctx.barrel_alias.as_deref(),
+        alias: ctx.alias(),
         resolver,
         exports: HashMap::new(),
         visited: HashSet::new(),

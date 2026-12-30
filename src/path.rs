@@ -1,10 +1,44 @@
-use std::path::Path;
+use std::path::{MAIN_SEPARATOR, Path};
 
 pub fn barrel_export_path(file: &Path, barrel_dir: &Path, alias: Option<&str>) -> String {
     let rel = file.strip_prefix(barrel_dir).unwrap_or(file);
-    let without_ext = rel.with_extension("");
-    let prefix = alias.unwrap_or(".");
-    format!("{prefix}/{}", without_ext.display())
+    format!("{}/{}", alias.unwrap_or("."), extensionless(rel))
+}
+
+/// `path` the way an import without an extension names it. `.mts` and `.cts`
+/// have no such form, and other files (`data.json`) keep their full name.
+fn extensionless(path: &Path) -> String {
+    let path = path.to_string_lossy().replace(MAIN_SEPARATOR, "/");
+    for (suffix, replacement) in [
+        (".d.ts", ""),
+        (".d.mts", ".mjs"),
+        (".d.cts", ".cjs"),
+        (".mts", ".mjs"),
+        (".cts", ".cjs"),
+        (".ts", ""),
+        (".tsx", ""),
+        (".js", ""),
+        (".jsx", ""),
+    ] {
+        if let Some(stem) = path.strip_suffix(suffix) {
+            return format!("{stem}{replacement}");
+        }
+    }
+    path
+}
+
+/// What to append to an extensionless path to `target` when the consumer spells
+/// extensions out, as in `../lib/index.js`. NodeNext requires them.
+pub fn explicit_suffix(target: &Path, consumer_extension: &str) -> &'static str {
+    let name = target.to_string_lossy();
+    let writes_ts = matches!(consumer_extension, "ts" | "tsx" | "mts" | "cts");
+    match target.extension().and_then(|e| e.to_str()) {
+        Some("ts") if writes_ts && !name.ends_with(".d.ts") => ".ts",
+        Some("tsx") if writes_ts => ".tsx",
+        Some("ts" | "tsx" | "js") => ".js",
+        Some("jsx") => ".jsx",
+        _ => "",
+    }
 }
 
 /// Whether `file` belongs to `dir`'s own sources, as opposed to a package
@@ -28,8 +62,7 @@ pub fn is_relative_specifier(spec: &str) -> bool {
 pub fn get_import_path(from_file: &Path, to_file: &Path) -> String {
     let from_dir = from_file.parent().unwrap_or(Path::new(""));
     let rel = pathdiff::diff_paths(to_file, from_dir).unwrap_or_else(|| to_file.to_path_buf());
-    let without_ext = rel.with_extension("");
-    let normalized = without_ext.to_string_lossy().into_owned();
+    let normalized = extensionless(&rel);
     if normalized.starts_with("../") {
         normalized
     } else {

@@ -57,7 +57,7 @@ pub fn run(args: &Args) -> Result<()> {
         for name in &r.unresolved {
             writeln!(
                 stderr,
-                "warning: {display}: could not rewrite '{name}' (missing from barrel, unresolvable source, or defined in this file)",
+                "warning: {display}: could not rewrite '{name}' (not exported by the barrel, not importable from here, or defined in this file)",
             )?;
         }
         for usage in &r.skipped {
