@@ -9,6 +9,20 @@ license = "MIT"
 default = ["cli"]
 cli = ["dep:anyhow", "dep:clap"]
 
+# Skipped, rather than failing to compile, when `cli` is off.
+[[bin]]
+name = "barrel-reaper"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_args"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_headless"
+required-features = ["cli"]
+
 [dev-dependencies]
 assert_cmd = "2"
 tempfile = "3"
