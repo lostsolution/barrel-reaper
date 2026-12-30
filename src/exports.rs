@@ -7,15 +7,22 @@ use oxc_ast::ast::*;
 use oxc_parser::Parser;
 use oxc_span::SourceType;
 
-use crate::path::{barrel_export_path, resolved_export_path};
+use crate::path::{barrel_export_path, is_inside, is_relative_specifier};
 use crate::resolver::ModuleResolver;
 use crate::{Context, SymbolKind};
 
 #[derive(Debug, Clone)]
 pub struct BarrelExport {
+    /// The name `source_path` exports it under. Differs from the published
+    /// name for `export { a as b } from './x'`. Unused for `Namespace`.
+    pub imported_name: String,
     pub source_path: String,
     pub kind: SymbolKind,
     pub source_file_path: Option<PathBuf>,
+    /// `source_path` is a specifier copied from the barrel (`react`,
+    /// `~/utils`) rather than a path derived from `source_file_path`. It may
+    /// mean something else, or nothing, from the consumer's side.
+    pub verbatim: bool,
 }
 
 struct ExportCollector<'a> {
@@ -28,91 +35,12 @@ struct ExportCollector<'a> {
 }
 
 impl<'a> ExportCollector<'a> {
-    fn handle_export_all(&mut self, decl: &ExportAllDeclaration, file: &Path) {
-        let from_module = decl.source.value.as_str();
-        let resolved = self.resolver.resolve(from_module, file);
-
-        match &decl.exported {
-            // `export * as ns from './x'`: publishes `ns` as a single namespace.
-            Some(name_node) => {
-                self.exports.insert(
-                    name_node.name().to_string(),
-                    BarrelExport {
-                        source_path: resolved_export_path(
-                            resolved.as_deref(),
-                            from_module,
-                            self.barrel_dir,
-                            self.alias,
-                        ),
-                        kind: SymbolKind::Named,
-                        source_file_path: resolved,
-                    },
-                );
-            }
-            // `export * from './x'`: recurse and hoist every named export.
-            None => {
-                if let Some(target) = resolved {
-                    self.collect(&target);
-                }
-            }
-        }
-    }
-
-    fn handle_export_named(&mut self, decl: &ExportNamedDeclaration, file: &Path) {
-        if let Some(source) = &decl.source {
-            let from_module = source.value.as_str();
-            let resolved = self.resolver.resolve(from_module, file);
-            let source_path = resolved_export_path(
-                resolved.as_deref(),
-                from_module,
-                self.barrel_dir,
-                self.alias,
-            );
-            self.insert_reexports(&decl.specifiers, &source_path, resolved.as_deref());
-        } else if let Some(declaration) = &decl.declaration {
-            let source_path = barrel_export_path(file, self.barrel_dir, self.alias);
-            for name in declaration_names(declaration) {
-                self.exports.insert(
-                    name,
-                    BarrelExport {
-                        source_path: source_path.clone(),
-                        kind: SymbolKind::Named,
-                        source_file_path: Some(file.to_path_buf()),
-                    },
-                );
-            }
-        } else if !decl.specifiers.is_empty() {
-            // `export { foo };` — republishing a local/imported binding. Point
-            // at the current file and let TS follow any further re-export chain.
-            let source_path = barrel_export_path(file, self.barrel_dir, self.alias);
-            self.insert_reexports(&decl.specifiers, &source_path, Some(file));
-        }
-    }
-
-    fn insert_reexports(
-        &mut self,
-        specifiers: &[ExportSpecifier<'_>],
-        source_path: &str,
-        source_file_path: Option<&Path>,
-    ) {
-        for spec in specifiers {
-            let kind = if spec.local.name() == "default" {
-                SymbolKind::Default
-            } else {
-                SymbolKind::Named
-            };
-            self.exports.insert(
-                spec.exported.name().to_string(),
-                BarrelExport {
-                    source_path: source_path.to_string(),
-                    kind,
-                    source_file_path: source_file_path.map(Path::to_path_buf),
-                },
-            );
-        }
-    }
-
-    fn collect(&mut self, file: &Path) {
+    /// Visits explicit exports before `export *`, and the first writer of a
+    /// name wins: in ESM an explicit export always shadows a star export.
+    ///
+    /// `package` is set below an `export * from 'pkg'`. Everything found there
+    /// is imported from `pkg` itself, never from the package's inner files.
+    fn collect(&mut self, file: &Path, package: Option<&str>) {
         if !self.visited.insert(file.to_path_buf()) {
             return;
         }
@@ -125,55 +53,160 @@ impl<'a> ExportCollector<'a> {
         let allocator = Allocator::default();
         let parsed = Parser::new(&allocator, &source, source_type).parse();
 
+        let mut stars = Vec::new();
         for stmt in &parsed.program.body {
             match stmt {
-                Statement::ExportAllDeclaration(decl) => {
-                    self.handle_export_all(decl, file);
-                }
+                Statement::ExportAllDeclaration(decl) => match &decl.exported {
+                    Some(name) => {
+                        let ns = self.reexport(decl.source.value.as_str(), file);
+                        self.publish(name.name().as_str(), ns, file, package);
+                    }
+                    None => stars.push(decl.source.value.as_str()),
+                },
                 Statement::ExportNamedDeclaration(decl) => {
-                    self.handle_export_named(decl, file);
+                    self.collect_named(decl, file, package);
                 }
-                // Only the barrel's own `export default` becomes the published
-                // default. Defaults re-exported from deeper files arrive as
-                // named specifiers and are handled by `handle_export_named`.
-                Statement::ExportDefaultDeclaration(_) if file == self.barrel => {
-                    self.exports.insert(
-                        "default".to_string(),
-                        BarrelExport {
-                            source_path: barrel_export_path(file, self.barrel_dir, self.alias),
-                            kind: SymbolKind::Default,
-                            source_file_path: Some(file.to_path_buf()),
-                        },
-                    );
+                Statement::ExportDefaultDeclaration(_) => {
+                    let default = BarrelExport {
+                        imported_name: "default".to_string(),
+                        kind: SymbolKind::Default,
+                        ..self.local_export(file)
+                    };
+                    self.publish("default", default, file, package);
                 }
                 _ => {}
             }
+        }
+
+        for specifier in stars {
+            let Some(target) = self.resolver.resolve(specifier, file) else {
+                continue;
+            };
+            let enters_package =
+                !is_relative_specifier(specifier) && !is_inside(&target, self.barrel_dir);
+            self.collect(&target, package.or(enters_package.then_some(specifier)));
+        }
+    }
+
+    fn collect_named(&mut self, decl: &ExportNamedDeclaration, file: &Path, package: Option<&str>) {
+        if let Some(declaration) = &decl.declaration {
+            for name in declaration_names(declaration) {
+                let export = BarrelExport {
+                    imported_name: name.clone(),
+                    ..self.local_export(file)
+                };
+                self.publish(&name, export, file, package);
+            }
+            return;
+        }
+
+        // Without a `from`, `export { foo as bar };` republishes a local or
+        // imported binding. Point at the current file, which exports `bar`,
+        // and let TS follow any further re-export chain.
+        let from = decl
+            .source
+            .as_ref()
+            .map(|source| self.reexport(source.value.as_str(), file));
+        for spec in &decl.specifiers {
+            let (base, imported) = match &from {
+                Some(base) => (base.clone(), spec.local.name()),
+                None => (self.local_export(file), spec.exported.name()),
+            };
+            let export = BarrelExport {
+                imported_name: imported.to_string(),
+                kind: if imported == "default" {
+                    SymbolKind::Default
+                } else {
+                    SymbolKind::Named
+                },
+                ..base
+            };
+            self.publish(spec.exported.name().as_str(), export, file, package);
+        }
+    }
+
+    fn publish(&mut self, name: &str, export: BarrelExport, file: &Path, package: Option<&str>) {
+        // `export *` never re-exports a default.
+        if name == "default" && file != self.barrel {
+            return;
+        }
+        let export = match package {
+            Some(package) => BarrelExport {
+                imported_name: name.to_string(),
+                source_path: package.to_string(),
+                kind: SymbolKind::Named,
+                source_file_path: None,
+                verbatim: true,
+            },
+            None => export,
+        };
+        self.exports.entry(name.to_string()).or_insert(export);
+    }
+
+    /// An export that lives in `file` itself. Callers fill in the name.
+    fn local_export(&self, file: &Path) -> BarrelExport {
+        BarrelExport {
+            imported_name: String::new(),
+            source_path: if is_inside(file, self.barrel_dir) {
+                barrel_export_path(file, self.barrel_dir, self.alias)
+            } else {
+                // Placeholder: relative paths are re-rendered per consumer.
+                "./".to_string()
+            },
+            kind: SymbolKind::Named,
+            source_file_path: Some(file.to_path_buf()),
+            verbatim: false,
+        }
+    }
+
+    /// The module behind `from 'specifier'` in `file`, as a namespace. Callers
+    /// narrow it to a single name when they need one.
+    fn reexport(&self, specifier: &str, file: &Path) -> BarrelExport {
+        let namespace = BarrelExport {
+            imported_name: String::new(),
+            source_path: specifier.to_string(),
+            kind: SymbolKind::Namespace,
+            source_file_path: None,
+            verbatim: !is_relative_specifier(specifier),
+        };
+        match self.resolver.resolve(specifier, file) {
+            Some(target) if !namespace.verbatim || is_inside(&target, self.barrel_dir) => {
+                BarrelExport {
+                    kind: SymbolKind::Namespace,
+                    ..self.local_export(&target)
+                }
+            }
+            source_file_path => BarrelExport {
+                source_file_path,
+                ..namespace
+            },
         }
     }
 }
 
 fn declaration_names(decl: &Declaration) -> Vec<String> {
-    match decl {
-        Declaration::VariableDeclaration(v) => v
-            .declarations
-            .iter()
-            .filter_map(|d| d.id.get_identifier_name().map(|s| s.to_string()))
-            .collect(),
-        Declaration::FunctionDeclaration(f) => {
-            f.id.as_ref()
-                .map(|i| vec![i.name.to_string()])
-                .unwrap_or_default()
+    let id = match decl {
+        Declaration::VariableDeclaration(v) => {
+            return v
+                .declarations
+                .iter()
+                .flat_map(|d| d.id.get_binding_identifiers())
+                .map(|id| id.name.to_string())
+                .collect();
         }
-        Declaration::ClassDeclaration(c) => {
-            c.id.as_ref()
-                .map(|i| vec![i.name.to_string()])
-                .unwrap_or_default()
-        }
-        Declaration::TSTypeAliasDeclaration(t) => vec![t.id.name.to_string()],
-        Declaration::TSInterfaceDeclaration(i) => vec![i.id.name.to_string()],
-        Declaration::TSEnumDeclaration(e) => vec![e.id.name.to_string()],
-        _ => Vec::new(),
-    }
+        Declaration::FunctionDeclaration(f) => f.id.as_ref(),
+        Declaration::ClassDeclaration(c) => c.id.as_ref(),
+        Declaration::TSTypeAliasDeclaration(t) => Some(&t.id),
+        Declaration::TSInterfaceDeclaration(i) => Some(&i.id),
+        Declaration::TSEnumDeclaration(e) => Some(&e.id),
+        Declaration::TSImportEqualsDeclaration(i) => Some(&i.id),
+        Declaration::TSModuleDeclaration(m) => match &m.id {
+            TSModuleDeclarationName::Identifier(id) => Some(id),
+            TSModuleDeclarationName::StringLiteral(_) => None,
+        },
+        Declaration::TSGlobalDeclaration(_) => None,
+    };
+    id.map(|id| id.name.to_string()).into_iter().collect()
 }
 
 pub fn collect_exports(
@@ -196,6 +229,6 @@ pub fn collect_exports(
         visited: HashSet::new(),
     };
 
-    collector.collect(&barrel);
+    collector.collect(&barrel, None);
     collector.exports
 }

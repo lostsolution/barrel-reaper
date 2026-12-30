@@ -17,6 +17,8 @@ use crate::resolver::ModuleResolver;
 pub enum SymbolKind {
     Default,
     Named,
+    /// The whole module: `* as ns`.
+    Namespace,
 }
 
 pub struct Context {
@@ -43,7 +45,7 @@ pub fn reap(ctx: &Context) -> Vec<ReapedFile> {
     let exports = collect_exports(&ctx.barrel_file, ctx, &resolver);
 
     walk_barrel_candidates(ctx, &resolver, |path, source, statements| {
-        let result = reaper::rewrite(path.to_path_buf(), source, &statements, &exports, ctx);
+        let result = reaper::rewrite(path.to_path_buf(), source, &statements, &exports, &resolver);
         // Only write when something actually changed. Files with zero
         // rewrites are still returned (for their `unresolved` diagnostics).
         if !ctx.dry_run && result.imports_rewritten > 0 {

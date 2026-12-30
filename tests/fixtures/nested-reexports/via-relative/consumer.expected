@@ -1,5 +1,5 @@
 import { foo } from '../barrel/feature/impl';
-import { extras } from '../barrel/feature/extras';
+import * as extras from '../barrel/feature/extras';
 import { wrapped } from '../barrel/feature/wrapper';
 import { external } from '../shared/utils';
 import { nestedExternal } from '../shared/utils';

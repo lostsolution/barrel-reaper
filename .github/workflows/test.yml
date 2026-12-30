@@ -31,3 +31,6 @@ jobs:
 
       - name: Test
         run: cargo test --all-targets
+
+      - name: Type-check expected fixtures
+        run: cargo test --test typecheck -- --ignored

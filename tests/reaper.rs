@@ -81,10 +81,10 @@ fn barrel_default_export_is_recorded() {
 }
 
 #[test]
-fn namespace_reexport_is_named() {
+fn namespace_reexport_is_a_namespace() {
     let exports = collected_exports();
     let module_a = exports.get("ModuleA").expect("ModuleA missing");
-    assert_eq!(module_a.kind, SymbolKind::Named);
+    assert_eq!(module_a.kind, SymbolKind::Namespace);
     assert_eq!(module_a.source_path, "@barrel/module-a");
 }
 
@@ -94,6 +94,7 @@ fn renamed_named_reexport_keys_by_published_name() {
     assert!(exports.contains_key("b1Renamed"));
     assert!(exports.contains_key("b2Renamed"));
     assert_eq!(exports["b1Renamed"].kind, SymbolKind::Named);
+    assert_eq!(exports["b1Renamed"].imported_name, "b1");
 }
 
 #[test]

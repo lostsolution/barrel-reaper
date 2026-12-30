@@ -94,6 +94,24 @@ name and inherits its `SymbolKind`, so the default-vs-named *output* shape is
 decided at lookup time. The import-side AST shape (`default as def` is
 technically `Named` in the AST) is intentionally not load-bearing.
 
+`BarrelExport` also keeps the name the source module uses, so
+`export { a as b } from './m'` becomes `import { a as b } from './m'`. The first
+writer of a name wins and each file's explicit exports are visited before its
+`export *`, because ESM lets explicit exports shadow star exports.
+
+**Which path a consumer gets:**
+
+- Target inside the barrel directory: an alias path, or a consumer-relative
+  path when there is no alias.
+- Relative re-export to a file outside it: a consumer-relative path.
+- Non-relative re-export (`react`, `~/utils`): the barrel's own specifier, if
+  it is a package or resolves to the same file from the consumer. Otherwise a
+  consumer-relative path, because `paths` can differ per package.
+- Names found below `export * from 'pkg'` are imported from `pkg`, never from
+  its inner files.
+- Relative re-export that doesn't resolve: no path is correct, so the name is
+  flagged as unresolved.
+
 ## Concurrency
 
 The walker runs sequentially and feeds one `par_bridge` pipeline. Each worker
@@ -129,5 +147,10 @@ scenario directory holds a barrel + one or more consumers, with sibling
   resolve on disk. In relative mode we have no absolute target, so we can't
   compute the consumer-relative path; the name is flagged rather than
   rewritten against a wrong path.
+
+`tests/scenarios.rs` holds small single-purpose cases that build their own temp
+project. `tests/typecheck.rs` (opt-in, needs `npx`) runs `tsc` on the
+`.expected` files, since byte-equality can't tell whether they are valid
+TypeScript.
 
 Any output drift on any `.expected` file fails CI.
